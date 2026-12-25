@@ -142,7 +142,7 @@ func (h *harness) call(method, path string, body any, accept, contentType bool) 
 }
 
 func TestE2E_Protocol(t *testing.T) {
-	h := newHarness(t)
+	h := newHarness(t, "SERVER_MAX_BODY_BYTES=5242880")
 	h.fake.AddRow(fake.Row{Hostname: "existing", Domain: "example.com", RR: "A", Server: "192.0.2.5"})
 	h.fake.Reconfigure()
 	h.waitFor(h.healthURL+"/readyz", 200, 10*time.Second)
@@ -184,8 +184,8 @@ func TestE2E_Protocol(t *testing.T) {
 
 	big := map[string]any{"create": []map[string]any{{"dnsName": strings.Repeat("a", 6<<20), "recordType": "A"}}}
 	resp, _ = h.call(http.MethodPost, "/records", big, true, true)
-	if resp.StatusCode != 413 {
-		t.Errorf("oversize body = %d, want 413", resp.StatusCode)
+	if resp.StatusCode != 503 {
+		t.Errorf("oversize body = %d, want 503", resp.StatusCode)
 	}
 
 	for _, u := range []string{h.webhookURL + "/healthz", h.healthURL + "/healthz"} {

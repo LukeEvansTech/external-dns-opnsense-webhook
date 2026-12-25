@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/LukeEvansTech/external-dns-opnsense-webhook/internal/metrics"
+
+	dto "github.com/prometheus/client_model/go"
 	"sigs.k8s.io/external-dns/endpoint"
 	"sigs.k8s.io/external-dns/plan"
 )
@@ -240,6 +243,156 @@ func TestAdjustEndpoints_BadJSON(t *testing.T) {
 
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", rec.Code)
+	}
+}
+
+// droppedForSize reads the endpoints_dropped counter for the size reason.
+func droppedForSize(t *testing.T) float64 {
+	t.Helper()
+	var m dto.Metric
+	c := metrics.Get().EndpointsDroppedTotal.WithLabelValues(metrics.ProviderName, metrics.DropReasonSize)
+	if err := c.Write(&m); err != nil {
+		t.Fatalf("read counter: %v", err)
+	}
+
+	return m.GetCounter().GetValue()
+}
+
+// TestAdjustEndpoints_EndpointLimits covers the per-endpoint limits: an
+// endpoint over one of them is dropped alone, and its neighbours come back.
+func TestAdjustEndpoints_EndpointLimits(t *testing.T) {
+	// Not parallel: reads a process-wide counter before and after.
+	targets := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = "192.0.2.1"
+		}
+
+		return out
+	}
+	tests := []struct {
+		name string
+		e    *endpoint.Endpoint
+		kept bool
+	}{
+		{"at the target limit", endpoint.NewEndpoint("big.example.com", "A", targets(maxEndpointTargets)...), true},
+		{"over the target limit", endpoint.NewEndpoint("big.example.com", "A", targets(maxEndpointTargets+1)...), false},
+		{"over the size limit", endpoint.NewEndpoint("big.example.com", "TXT", strings.Repeat("x", maxEndpointBytes)), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, err := json.Marshal([]*endpoint.Endpoint{
+				endpoint.NewEndpoint("first.example.com", "A", "192.0.2.2"),
+				tt.e,
+				endpoint.NewEndpoint("last.example.com", "A", "192.0.2.3"),
+			})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			before := droppedForSize(t)
+
+			rec := httptest.NewRecorder()
+			New(&fakeProvider{}).AdjustEndpoints(rec, newRequest(http.MethodPost, "/adjustendpoints", body, map[string]string{
+				"Content-Type": string(mediaTypeVersion1),
+				"Accept":       string(mediaTypeVersion1),
+			}))
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			var out []*endpoint.Endpoint
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			names := make([]string, 0, len(out))
+			for _, e := range out {
+				names = append(names, e.DNSName)
+			}
+			want, wantDropped := "first.example.com last.example.com", 1.0
+			if tt.kept {
+				want, wantDropped = "first.example.com big.example.com last.example.com", 0
+			}
+			if got := strings.Join(names, " "); got != want {
+				t.Errorf("endpoints = %q, want %q", got, want)
+			}
+			if got := droppedForSize(t) - before; got != wantDropped {
+				t.Errorf("dropped counter moved by %v, want %v", got, wantDropped)
+			}
+		})
+	}
+}
+
+func TestAdjustEndpoints_BodyShapes(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"null is an empty set", "null", http.StatusOK},
+		{"empty array", "[]", http.StatusOK},
+		{"empty body", "", http.StatusBadRequest},
+		{"object", "{}", http.StatusBadRequest},
+		{"element of the wrong type", `["a.example.com"]`, http.StatusBadRequest},
+		{"array cut off", `[{"dnsName":"a.example.com"}`, http.StatusBadRequest},
+		{"wrong closing bracket", `[{"dnsName":"a.example.com"}}`, http.StatusBadRequest},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			rec := httptest.NewRecorder()
+			New(&fakeProvider{}).AdjustEndpoints(rec, newRequest(http.MethodPost, "/adjustendpoints", []byte(tt.body), map[string]string{
+				"Content-Type": string(mediaTypeVersion1),
+				"Accept":       string(mediaTypeVersion1),
+			}))
+
+			if rec.Code != tt.want {
+				t.Errorf("status = %d, want %d; body=%s", rec.Code, tt.want, rec.Body.String())
+			}
+		})
+	}
+}
+
+// TestBodyOverLimit pins the status for a body over SERVER_MAX_BODY_BYTES:
+// external-dns retries on 500 to 510 and exits on any other failure.
+func TestBodyOverLimit(t *testing.T) {
+	t.Parallel()
+	wh := New(&fakeProvider{})
+	eps := []*endpoint.Endpoint{
+		endpoint.NewEndpoint("a.example.com", "A", "192.0.2.1"),
+		endpoint.NewEndpoint("b.example.com", "A", "192.0.2.2"),
+	}
+	tests := []struct {
+		path    string
+		handler http.HandlerFunc
+		body    any
+	}{
+		{"/records", wh.ApplyChanges, &plan.Changes{Create: eps}},
+		{"/adjustendpoints", wh.AdjustEndpoints, eps},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			t.Parallel()
+			body, err := json.Marshal(tt.body)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			rec := httptest.NewRecorder()
+			req := newRequest(http.MethodPost, tt.path, body, map[string]string{
+				"Content-Type": string(mediaTypeVersion1),
+				"Accept":       string(mediaTypeVersion1),
+			})
+			req.Body = http.MaxBytesReader(rec, req.Body, int64(len(body)-1))
+
+			tt.handler(rec, req)
+
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Errorf("status = %d, want 503; body=%s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 

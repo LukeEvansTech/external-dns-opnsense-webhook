@@ -19,7 +19,8 @@ const (
 	labelProvider = "provider"
 
 	// Reasons AdjustEndpoints drops an endpoint. The set is closed because it
-	// is a metric label; Provider.dropReason returns nothing outside it.
+	// is a metric label; Provider.dropReason returns nothing outside it, and
+	// DropReasonSize is the webhook decoder's own.
 	DropReasonType          = "type"
 	DropReasonSetIdentifier = "set-identifier"
 	DropReasonWildcard      = "wildcard"
@@ -27,6 +28,7 @@ const (
 	DropReasonDomain        = "domain"
 	DropReasonName          = "name"
 	DropReasonTXT           = "txt"
+	DropReasonSize          = "size"
 
 	reconfigureOK    = "ok"
 	reconfigureError = "error"
@@ -397,6 +399,7 @@ var DropReasons = []string{
 	DropReasonDomain,
 	DropReasonName,
 	DropReasonTXT,
+	DropReasonSize,
 }
 
 // preCreateChildren creates the counter children whose label sets are closed,

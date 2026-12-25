@@ -113,7 +113,7 @@ bad value exits non-zero before either listener is bound.
 | `OPNSENSE_APPLY_TIMEOUT`                                                                              | `120s`                         | Budget for the converge phases of one `ApplyChanges`. Must exceed `OPNSENSE_RECONFIGURE_TIMEOUT`. Runs detached from the request context.                                                                                  |
 | `SERVER_HOST` / `SERVER_PORT`                                                                         | `localhost` / `8888`           | Webhook API, loopback only; external-dns reaches it inside the pod.                                                                                                                                                        |
 | `SERVER_READ_TIMEOUT` / `SERVER_READ_HEADER_TIMEOUT` / `SERVER_WRITE_TIMEOUT` / `SERVER_IDLE_TIMEOUT` | `60s` / `5s` / `180s` / `120s` | The write timeout exceeds the apply budget plus one reconfigure so a long batch is never cut off by the server; the binary refuses to start otherwise.                                                                     |
-| `SERVER_MAX_HEADER_BYTES` / `SERVER_MAX_BODY_BYTES`                                                   | `65536` / `5242880`            | 64 KiB of headers, 5 MiB of body.                                                                                                                                                                                          |
+| `SERVER_MAX_HEADER_BYTES` / `SERVER_MAX_BODY_BYTES`                                                   | `65536` / `16777216`           | 64 KiB of headers, 16 MiB of body. A larger body is answered with 503, which external-dns logs and retries. See [Request size](#request-size).                                                                             |
 | `HEALTH_SERVER_ADDR`                                                                                  | `:8080`                        | `/healthz`, `/readyz`, `/metrics` on all interfaces. The external-dns chart's `http-webhook` container port is 8080, so kubelet probes and the ServiceMonitor land here. `/healthz` and `/readyz` are also served on 8888. |
 | `READINESS_CACHE_TTL`                                                                                 | `30s`                          | How long a `/readyz` verdict is reused before the upstream is probed again.                                                                                                                                                |
 | `PPROF_ENABLED`                                                                                       | `false`                        | Mounts `/debug/pprof/*` on the health server. Logs a WARN when on.                                                                                                                                                         |
@@ -147,6 +147,26 @@ provider probes the firewall in the background. external-dns negotiates `GET /`
 with a few retries and exits fatally if none succeeds, so the listener has to
 answer within seconds of container start regardless of the firewall.
 Reachability gates `/readyz`, never the process.
+
+## Request size
+
+Two limits apply to a request from external-dns:
+
+- One endpoint may have at most 256 targets and take at most 64 KiB of JSON. An
+  endpoint over either limit is dropped from `POST /adjustendpoints` with a
+  warning that names it and the reason `size`; the others are kept. The limits
+  are fixed and far above normal use: each target is a host-override row of its
+  own, and a DNS message holds at most 64 KiB.
+- The whole body may take at most `SERVER_MAX_BODY_BYTES`. A larger one is
+  answered with 503 and logged as an error. external-dns (v0.24.0) logs that and
+  tries again on its next pass; until the body fits, nothing is changed. Memory
+  use grows with this value, to several times the body, so raise the container's
+  memory limit with it.
+
+With `policy: sync`, an endpoint that is dropped after it was published looks
+removed to external-dns, so its records are deleted. They come back once the
+endpoint is within the limits. With `policy: upsert-only` the old records stay
+and are no longer updated.
 
 ## Ports
 
@@ -186,7 +206,8 @@ external-dns retry it forever. The reason set is closed, and it is the `reason`
 label on `externaldns_webhook_opnsense_endpoints_dropped_total`: `type` (not A,
 AAAA or TXT), `set-identifier`, `wildcard`, `apex` (the name equals a
 configured domain), `domain` (outside `OPNSENSE_DOMAINS`), `name` (any other
-split failure), `txt` (a TXT target failing the length or character rules).
+split failure), `txt` (a TXT target failing the length or character rules),
+`size` (over a per-endpoint limit, see [Request size](#request-size)).
 
 ## Metrics
 
