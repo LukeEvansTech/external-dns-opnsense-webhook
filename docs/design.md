@@ -245,17 +245,27 @@ Algorithm:
   - **3.** remove surplus A/AAAA rows;
   - **4.** remove surplus TXT rows.
 
-  Phases 1 and 3 protect phases 2 and 4: if any TXT write failed in phase 1,
-  phase 2 is skipped for this cycle (no data row is created without its
-  registry row), and if any data delete failed in phase 3, phase 4 is skipped
-  (no registry row is removed while its data row remains). Every key a skipped
-  add/set phase would have written is marked failed, so the remove phase keeps
-  its existing rows too: a name never loses the rows its new targets were meant
-  to replace. The provider cannot pair a TXT row with the data name it covers,
-  because the registry's prefix is external-dns's concern, so the gate is per
-  phase, not per name; a skipped phase converges on the next reconcile by I3.
-  Within a phase, one name's failure never stops another name. Errors are
-  collected with `errors.Join`.
+  Phases 1 and 3 protect phases 2 and 4, per data name: a name whose TXT write
+  failed or was rejected in phase 1 is held back from phase 2 (no data row is
+  created without its registry row), and a name whose data delete failed in
+  phase 3 is held back from phase 4 (no registry row is removed while its data
+  row remains). Every key held back from the add/set phase is marked failed, so
+  the remove phase keeps its existing rows too: a name never loses the rows its
+  new targets were meant to replace.
+
+  The registry's prefix is external-dns's concern, so a TXT row's own name does
+  not say which data name it covers. The endpoint does: the TXT registry sets
+  the label `ownedRecord` to the data name on every TXT endpoint it generates
+  (`registry/txt/registry.go`, v0.24.0), and labels are part of the webhook
+  JSON. The label carries no record type, so A and AAAA of one name are held
+  together. A TXT endpoint without the label falls back to the whole phase: its
+  failure in phase 1 holds every data key, and any failure in phase 3 holds it.
+
+  A held name is tried again whenever external-dns plans it again. That
+  converges by I3 once the cause is gone; a registry value that can never be
+  written (over 255 bytes) keeps its own name unwritten, with an error on every
+  reconcile, until the value changes. No name's failure stops another name,
+  except through the fallback. Errors are collected with `errors.Join`.
 
   After each phase that wrote, the provider re-reads the table (the same
   consistent paginated read as 6.1, one read per writing phase, so at most
@@ -266,12 +276,12 @@ Algorithm:
   `description`, `addptr`), a deleted row is gone. A write the firewall
   acknowledged but did not keep is logged at error with name, type and uuid,
   counted in `externaldns_webhook_opnsense_lost_writes_total{operation}`, and
-  recorded as that phase's failure, so the gate above holds for the phases
-  after it: a lost registry TXT blocks the data creates, a lost data delete
-  keeps the registry row. `ApplyChanges` returns an error naming the write,
-  and the next reconcile converges by I3. The rows that did land are still
-  reconfigured. The read is a safety net, not a gate: if it fails, that is
-  logged and the apply carries on.
+  recorded as that name's failure in the phase, so the gate above holds for the
+  phases after it: a lost registry TXT blocks its data creates, a lost data
+  delete keeps its registry row. `ApplyChanges` returns an error naming the
+  write, and the next reconcile converges by I3. The rows that did land are
+  still reconfigured. The read is a safety net, not a gate: if it fails, that
+  is logged and the apply carries on.
 
 - **5. Deletes never cascade silently.** `delHostOverride` deletes the row's
   aliases with it, so a row with any enabled `_children` is never deleted by
@@ -449,7 +459,9 @@ credentials.
   TXT create, A create, update and A delete each acknowledged by the firewall
   but not saved; process restart with a pending reconfigure). Each scenario
   must reach the desired state within three reconciles with no manual step,
-  and both the config table and the served table are asserted.
+  and both the config table and the served table are asserted. One further
+  scenario never converges by design: a name whose registry value is over 255
+  bytes stays unwritten while another name is created, updated and deleted.
 - End-to-end (`-tags e2e`, CI on PRs): protocol level against the fake:
   negotiate, records, apply with a create and a delete, 406/413, readiness
   reflecting upstream failure.
@@ -495,7 +507,8 @@ credentials.
   in DNS. Harmless; documented.
 - **Registry TXT under 255 bytes**: label strings here are around 105
   characters; a long namespace/name pair could approach the cap. The provider
-  refuses rather than truncates, and the metric makes it visible.
+  refuses rather than truncates, the metric makes it visible, and only the name
+  that row covers stays unwritten (6.2 step 4).
 - **Hand-made aliases on managed rows** block deletion (6.2 step 5) by design;
   `externaldns_webhook_opnsense_delete_blocked_total` makes it visible and the
   operator re-homes or removes the alias.
@@ -513,10 +526,12 @@ credentials.
   delete succeeds and the TXT delete then fails (phase 3 succeeds, phase 4
   fails), the TXT row stays: external-dns's TXT registry folds registry rows
   into ownership labels and never returns them as endpoints, so no later plan
-  deletes them. The reconcile suite pins this behaviour. The rows are harmless
-  to DNS; listing and deleting them is the operator's migration tooling's job.
-  A provider-side reaper (remembering failed TXT deletes across reconciles) is
-  a possible v1.x improvement, not in v1.
+  deletes them. The reconcile suite pins this behaviour. A TXT row held back
+  from phase 4 although its own data row went (the name's other record type
+  failed, or the endpoint had no label) stays the same way. The rows are
+  harmless to DNS; listing and deleting them is the operator's migration
+  tooling's job. A provider-side reaper (remembering failed TXT deletes across
+  reconciles) is a possible v1.x improvement, not in v1.
 - **Unbound restart per apply**: each apply with changes stops and starts
   Unbound (cache preserved unless `cacheflush` is set).
   `--min-event-sync-interval` on the controller bounds the rate if HTTPRoute
