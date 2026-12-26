@@ -64,6 +64,14 @@ func ep(name, rr string, ttl int64, targets ...string) *endpoint.Endpoint {
 	return endpoint.NewEndpointWithTTL(name, rr, endpoint.TTL(ttl), targets...)
 }
 
+// regTXT is a registry TXT endpoint as external-dns's TXT registry generates
+// it: labelled with the data name it covers.
+func regTXT(name, value, owned string) *endpoint.Endpoint {
+	e := ep(name, "TXT", 0, value)
+	e.Labels[endpoint.OwnedRecordLabelKey] = owned
+	return e
+}
+
 func rowsByKind(f *fake.Server) (a, txt []fake.Row) {
 	for _, r := range f.Rows() {
 		if r.RR == "TXT" {
@@ -458,6 +466,179 @@ func TestApply_TXTFailureKeepsExistingDataRows(t *testing.T) {
 	a, txt = rowsByKind(f)
 	if len(a) != 1 || a[0].Server != "192.0.2.2" || len(txt) != 1 {
 		t.Errorf("after second apply: data=%+v TXT=%d", a, len(txt))
+	}
+}
+
+// TestApply_GateIsPerName pins the scope of the two gates: a registry row that
+// could not be written, or a data row that could not be removed, holds back the
+// keys of its own data name and no other. Where the TXT endpoint does not say
+// which name it covers, invariant I1 can only be kept by holding every key.
+func TestApply_GateIsPerName(t *testing.T) {
+	const (
+		appTXT   = "k8s.main.a-app.example.com"
+		otherTXT = "k8s.main.a-other.example.com"
+	)
+	oversized := `"` + strings.Repeat("n", maxTXTBytes+1) + `"`
+	seedRow := func(f *fake.Server, host, rr, value string) string {
+		r := fake.Row{Hostname: host, Domain: "example.com", RR: rr, Description: "external-dns"}
+		if rr == "TXT" {
+			r.TXTData = stripTXTQuotes(value)
+		} else {
+			r.Server = value
+		}
+		return f.AddRow(r)
+	}
+	seedBoth := func(f *fake.Server) string {
+		id := seedRow(f, "app", "A", "192.0.2.1")
+		seedRow(f, "k8s.main.a-app", "TXT", label)
+		seedRow(f, "other", "A", "192.0.2.2")
+		seedRow(f, "k8s.main.a-other", "TXT", label)
+		return id
+	}
+	cases := []struct {
+		name    string
+		seed    func(f *fake.Server)
+		fault   *fake.Fault
+		changes *plan.Changes
+		wantErr error
+		// want is the converged table as "type name value" lines, with the
+		// value left out for TXT rows.
+		want []string
+	}{
+		{
+			name: "rejected TXT holds its own name only",
+			changes: &plan.Changes{Create: []*endpoint.Endpoint{
+				ep("app.example.com", "A", 0, "192.0.2.1"),
+				regTXT(appTXT, oversized, "app.example.com"),
+				ep("other.example.com", "A", 0, "192.0.2.2"),
+				regTXT(otherTXT, label, "other.example.com"),
+			}},
+			wantErr: ErrTXTInvalid,
+			want:    []string{"A other.example.com 192.0.2.2", "TXT " + otherTXT},
+		},
+		{
+			name: "rejected TXT holds every data type of its name",
+			changes: &plan.Changes{Create: []*endpoint.Endpoint{
+				ep("app.example.com", "A", 0, "192.0.2.1"),
+				ep("app.example.com", "AAAA", 0, "2001:db8::1"),
+				regTXT(appTXT, oversized, "app.example.com"),
+				ep("other.example.com", "AAAA", 0, "2001:db8::2"),
+			}},
+			wantErr: ErrTXTInvalid,
+			want:    []string{"AAAA other.example.com 2001:db8::2"},
+		},
+		{
+			name: "rejected TXT keeps the rows of its name while another updates",
+			seed: func(f *fake.Server) { seedBoth(f) },
+			changes: &plan.Changes{UpdateNew: []*endpoint.Endpoint{
+				ep("app.example.com", "A", 0, "192.0.2.11"),
+				regTXT(appTXT, oversized, "app.example.com"),
+				ep("other.example.com", "A", 0, "192.0.2.12"),
+				regTXT(otherTXT, label, "other.example.com"),
+			}},
+			wantErr: ErrTXTInvalid,
+			want: []string{
+				"A app.example.com 192.0.2.1", "A other.example.com 192.0.2.12",
+				"TXT " + appTXT, "TXT " + otherTXT,
+			},
+		},
+		{
+			// Keys converge in name order, so the first add is app's TXT.
+			name:  "lost TXT write holds its own name only",
+			fault: &fake.Fault{Op: fake.OpAddHostOverride, Lost: true, Times: 1},
+			changes: &plan.Changes{Create: []*endpoint.Endpoint{
+				ep("app.example.com", "A", 0, "192.0.2.1"),
+				regTXT(appTXT, label, "app.example.com"),
+				ep("other.example.com", "A", 0, "192.0.2.2"),
+				regTXT(otherTXT, label, "other.example.com"),
+			}},
+			wantErr: ErrLostWrite,
+			want:    []string{"A other.example.com 192.0.2.2", "TXT " + otherTXT},
+		},
+		{
+			name: "label is compared as a normalised name",
+			changes: &plan.Changes{Create: []*endpoint.Endpoint{
+				ep("app.example.com", "A", 0, "192.0.2.1"),
+				regTXT(appTXT, oversized, "App.Example.com."),
+			}},
+			wantErr: ErrTXTInvalid,
+		},
+		{
+			name:  "one TXT row covering two names holds both",
+			fault: &fake.Fault{Op: fake.OpAddHostOverride, Lost: true, Times: 1},
+			changes: &plan.Changes{Create: []*endpoint.Endpoint{
+				ep("app.example.com", "A", 0, "192.0.2.1"),
+				regTXT(appTXT, label, "app.example.com"),
+				ep("other.example.com", "A", 0, "192.0.2.2"),
+				regTXT(appTXT, label, "other.example.com"),
+			}},
+			wantErr: ErrLostWrite,
+		},
+		{
+			name: "rejected TXT without a label holds every name",
+			changes: &plan.Changes{Create: []*endpoint.Endpoint{
+				ep("app.example.com", "A", 0, "192.0.2.1"),
+				ep(appTXT, "TXT", 0, oversized),
+				ep("other.example.com", "A", 0, "192.0.2.2"),
+				regTXT(otherTXT, label, "other.example.com"),
+			}},
+			wantErr: ErrTXTInvalid,
+			want:    []string{"TXT " + otherTXT},
+		},
+		{
+			name: "blocked data delete keeps the TXT of its own name only",
+			seed: func(f *fake.Server) { f.AddAlias(seedBoth(f), "www", "") },
+			changes: &plan.Changes{Delete: []*endpoint.Endpoint{
+				ep("app.example.com", "A", 0, "192.0.2.1"),
+				regTXT(appTXT, label, "app.example.com"),
+				ep("other.example.com", "A", 0, "192.0.2.2"),
+				regTXT(otherTXT, label, "other.example.com"),
+			}},
+			wantErr: ErrAliasChildren,
+			want:    []string{"A app.example.com 192.0.2.1", "TXT " + appTXT},
+		},
+		{
+			name: "blocked data delete keeps a TXT without a label",
+			seed: func(f *fake.Server) { f.AddAlias(seedBoth(f), "www", "") },
+			changes: &plan.Changes{Delete: []*endpoint.Endpoint{
+				ep("app.example.com", "A", 0, "192.0.2.1"),
+				ep(appTXT, "TXT", 0, label),
+				ep("other.example.com", "A", 0, "192.0.2.2"),
+				regTXT(otherTXT, label, "other.example.com"),
+			}},
+			wantErr: ErrAliasChildren,
+			want:    []string{"A app.example.com 192.0.2.1", "TXT " + appTXT},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fake.New(t)
+			if tc.seed != nil {
+				tc.seed(f)
+			}
+			p := testProvider(t, f)
+			// One worker, so that a fault aimed at the first call hits the
+			// first key.
+			p.cfg.ApplyWorkers = 1
+			if tc.fault != nil {
+				f.Inject(*tc.fault)
+			}
+			if err := p.ApplyChanges(context.Background(), tc.changes); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			got := make([]string, 0, len(f.Rows()))
+			for _, r := range f.Rows() {
+				line := r.RR + " " + r.Hostname + "." + r.Domain
+				if r.RR != "TXT" {
+					line += " " + r.Server
+				}
+				got = append(got, line)
+			}
+			sort.Strings(got)
+			if strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+				t.Errorf("rows = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

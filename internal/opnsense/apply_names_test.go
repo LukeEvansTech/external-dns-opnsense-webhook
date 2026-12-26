@@ -56,6 +56,45 @@ func TestApply_InvalidTXTNameBlocksDataCreates(t *testing.T) {
 	}
 }
 
+// TestApply_InvalidTXTNameHoldsItsOwnNameOnly is the same rejection with the
+// label external-dns's registry sets: the row says which data name it covers, so
+// that name waits and the other one is written.
+func TestApply_InvalidTXTNameHoldsItsOwnNameOnly(t *testing.T) {
+	cases := []struct {
+		name    string
+		txtName string
+		want    error
+	}{
+		{"empty label", "app-txt..example.com", ErrNameInvalid},
+		{"name too long", "a-" + longHost(maxNameBytes) + ".example.com", ErrNameInvalid},
+		{"outside the domains", "a-app.other.org", ErrNameOutsideDomains},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fake.New(t)
+			p := testProvider(t, f)
+			refused := rawEP(tc.txtName, "TXT", label)
+			refused.Labels = endpoint.Labels{endpoint.OwnedRecordLabelKey: "app.example.com"}
+			err := p.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{
+				ep("app.example.com", "A", 0, "192.0.2.1"),
+				refused,
+				ep("other.example.com", "A", 0, "192.0.2.2"),
+				regTXT("a-other.example.com", label, "other.example.com"),
+			}})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			a, txt := rowsByKind(f)
+			if len(a) != 1 || a[0].Hostname != "other" {
+				t.Errorf("A = %+v; want only the name whose registry row was accepted", a)
+			}
+			if len(txt) != 1 || txt[0].Hostname != "a-other" {
+				t.Errorf("TXT = %+v; want only the accepted registry row", txt)
+			}
+		})
+	}
+}
+
 // TestApply_InvalidDataNameFailsItsKeyOnly is the other side of the gate: a
 // data name that cannot be written is reported, and other names are written.
 func TestApply_InvalidDataNameFailsItsKeyOnly(t *testing.T) {

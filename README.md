@@ -194,6 +194,12 @@ most 253 bytes; any other name is dropped as `name`. A TXT target that contains
 `heritage=external-dns`, the marker of external-dns's own registry rows, is
 dropped as `txt`.
 
+The rows external-dns's TXT registry adds are checked on write, for the length
+and shape of the name and for the TXT rules. One that cannot be written fails
+with an error and holds back the creates and updates of the data name it covers;
+other names are written. If it does not carry the registry's `ownedRecord`
+label, all data creates and updates wait for the next cycle.
+
 ## Metrics
 
 Everything is registered under the `externaldns_webhook` namespace and carries
