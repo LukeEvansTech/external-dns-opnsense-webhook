@@ -242,18 +242,20 @@ func (r *applyRun) removeRow(k rowKey, uuid string) {
 // retarget records a write the firewall accepted against the snapshot row, so
 // a later phase sees the row as it now is rather than as it was read. byKey is
 // the only index the apply path consults, and a write never moves a row
-// between keys — the panic below states that invariant rather than trusting
-// it, because a row that silently changed key would be indexed under the old
-// one and leak past every later phase.
-func (r *applyRun) retarget(k rowKey, row *hostRow, f hostFields) {
+// between keys, because foldChanges checks every name it splits. The error
+// below states that invariant rather than trusting it: a row that silently
+// changed key would be indexed under the old one and leak past every later
+// phase. Like any failed write, it fails its own key only.
+func (r *applyRun) retarget(k rowKey, row *hostRow, f hostFields) error {
 	if got := (rowKey{name: joinName(f.Hostname, f.Domain), rr: f.RR}); got != k {
-		panic(fmt.Sprintf("opnsense: write would move row %s from %v to %v", row.UUID, k, got))
+		return fmt.Errorf("%w: the write moved the row to %s %s", ErrNameInvalid, got.rr, got.name)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	row.Hostname, row.Domain, row.RR = f.Hostname, f.Domain, f.RR
 	row.Server, row.TXTData = f.Server, f.TXTData
 	row.TTL, row.AddPTR, row.Description = f.TTL, f.AddPTR, f.Description
+	return nil
 }
 
 // foldChanges turns the plan into one desired set per key. Create and
@@ -261,10 +263,10 @@ func (r *applyRun) retarget(k rowKey, row *hostRow, f hostFields) {
 // being replaced and is read from the snapshot instead. Endpoints that fail
 // validation are reported and skipped; nothing else in the plan is affected.
 //
-// The third return is how many distinct keys were dropped for an invalid TXT
-// target. Those keys never reach a phase, so apply counts them against the TXT
-// add/set phase instead: a registry row rejected here is as absent as one whose
-// write failed, and invariant I1 holds either way.
+// The third return is how many distinct TXT keys were dropped for a name or a
+// target that cannot be written. Those keys never reach a phase, so apply counts
+// them against the TXT add/set phase instead: a registry row rejected here is as
+// absent as one whose write failed, and invariant I1 holds either way.
 //
 // Two endpoints can name the same key. Identical content is harmless — the
 // second is simply redundant — but two that disagree describe a plan with no
@@ -279,8 +281,14 @@ func (p *Provider) foldChanges(changes *plan.Changes) (map[rowKey]*desiredSet, [
 	define := func(e *endpoint.Endpoint, empty bool) {
 		name := normaliseName(e.DNSName)
 		host, domain, err := splitName(name, p.cfg.Domains)
+		if err == nil && !empty {
+			err = checkName(name, host, domain)
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s %s: %w", e.RecordType, name, err))
+			if !empty && isTXT(e.RecordType) {
+				rejectedTXT[rowKey{name: name, rr: e.RecordType}] = true
+			}
 			return
 		}
 		if !empty && len(e.Targets) == 0 {
@@ -349,7 +357,7 @@ func sameSet(a, b *desiredSet) bool {
 
 // apply runs the four phases from the design: TXT add/set, data add/set, data
 // remove, TXT remove. Each phase drains before the next so a data row never
-// exists without its TXT row across a failure boundary. A TXT target the fold
+// exists without its TXT row across a failure boundary. A TXT key the fold
 // rejected is counted as a failure of the TXT add/set phase before the phases
 // run, so the same gate that holds after a failed registry write also holds
 // after an invalid one.
@@ -367,8 +375,8 @@ func (p *Provider) apply(ctx context.Context, changes *plan.Changes) error {
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i].name < keys[j].name })
 
-	// Seeded, not assigned in the loop: a key the fold dropped for an invalid
-	// TXT target is not in sets at all, so the TXT phase can only ever report
+	// Seeded, not assigned in the loop: a TXT key the fold dropped for its name
+	// or its target is not in sets at all, so the TXT phase can only ever report
 	// zero failures for it, and the data rows it was to claim would be created
 	// with nothing recording who owns them.
 	failures := make([]int, len(applyPhases))
@@ -608,7 +616,9 @@ func (p *Provider) setRow(ctx context.Context, run *applyRun, k rowKey, r *hostR
 	if err := p.client.SetHostOverride(ctx, r.UUID, f); err != nil {
 		return fmt.Errorf("set %s %s -> %s (%s): %w", k.rr, k.name, target, r.UUID, err)
 	}
-	run.retarget(k, r, f)
+	if err := run.retarget(k, r, f); err != nil {
+		return fmt.Errorf("set %s %s -> %s (%s): %w", k.rr, k.name, target, r.UUID, err)
+	}
 	run.record(changeUpdate, k, r.UUID, f)
 	metrics.Get().RecordChange(changeUpdate, k.rr)
 	slog.Info("updated override", "name", k.name, "type", k.rr, "target", target, "uuid", r.UUID)

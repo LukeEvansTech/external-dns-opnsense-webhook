@@ -138,8 +138,8 @@ func (p *Provider) AdjustEndpoints(in []*endpoint.Endpoint) ([]*endpoint.Endpoin
 //
 // Two checks are stricter than the write path, because they hold for a source
 // but not for the registry, whose rows reach ApplyChanges without passing
-// through here: a name must have plain labels and read back as it was asked
-// for, and a TXT value must not carry the registry's marker.
+// through here: a name must have plain labels, and a TXT value must not carry
+// the registry's marker.
 func (p *Provider) dropReason(e *endpoint.Endpoint, name string) string {
 	switch {
 	case e.RecordType != recordTypeA && e.RecordType != recordTypeAAAA && e.RecordType != recordTypeTXT:
@@ -157,7 +157,7 @@ func (p *Provider) dropReason(e *endpoint.Endpoint, name string) string {
 		return metrics.DropReasonApex
 	case errors.Is(err, ErrNameOutsideDomains):
 		return metrics.DropReasonDomain
-	case err != nil, !hasPlainLabels(host), joinName(host, domain) != name:
+	case err != nil, !hasPlainLabels(host), checkName(name, host, domain) != nil:
 		return metrics.DropReasonName
 	}
 	if e.RecordType == recordTypeTXT {

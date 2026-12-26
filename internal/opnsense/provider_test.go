@@ -2,6 +2,7 @@ package opnsense
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -94,6 +95,8 @@ func TestProvider_AdjustEndpointsReasons(t *testing.T) {
 // kept name is also written and read back, because external-dns only converges
 // on a name the table returns as it was asked for.
 func TestProvider_SourceNameShapes(t *testing.T) {
+	longestLabel := strings.Repeat("a", maxLabelBytes) + ".example.com"
+	longestName := longHost(maxNameBytes-len(".example.com")) + ".example.com"
 	cases := []struct {
 		name    string
 		dnsName string
@@ -112,6 +115,8 @@ func TestProvider_SourceNameShapes(t *testing.T) {
 		{"punycode", "xn--fiq228c.example.com", "xn--fiq228c.example.com", ""},
 		{"registry prefix", "k8s.main.a-app.example.com", "k8s.main.a-app.example.com", ""},
 		{"registry suffix", "app-a-txt.example.com", "app-a-txt.example.com", ""},
+		{"longest label", longestLabel, longestLabel, ""},
+		{"longest name", longestName, longestName, ""},
 
 		{"empty last label", "a..example.com", "", "name"},
 		{"only empty labels", "..example.com", "", "name"},
@@ -122,6 +127,8 @@ func TestProvider_SourceNameShapes(t *testing.T) {
 		{"slash", "a/b.example.com", "", "name"},
 		{"quote", `a"b.example.com`, "", "name"},
 		{"non-ascii", "café.example.com", "", "name"},
+		{"label too long", "a" + longestLabel, "", "name"},
+		{"name too long", "a" + longestName, "", "name"},
 
 		{"wildcard", "*.example.com", "", "wildcard"},
 		{"inner wildcard", "a.*.example.com", "", "wildcard"},

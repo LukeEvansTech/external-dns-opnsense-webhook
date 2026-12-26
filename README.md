@@ -188,6 +188,12 @@ AAAA or TXT), `set-identifier`, `wildcard`, `apex` (the name equals a
 configured domain), `domain` (outside `OPNSENSE_DOMAINS`), `name` (any other
 split failure), `txt` (a TXT target failing the length or character rules).
 
+In the host part of a name (what is left of the configured domain) every label
+must be 1 to 63 bytes of letters, digits, `-` and `_`, and the whole name at
+most 253 bytes; any other name is dropped as `name`. A TXT target that contains
+`heritage=external-dns`, the marker of external-dns's own registry rows, is
+dropped as `txt`.
+
 ## Metrics
 
 Everything is registered under the `externaldns_webhook` namespace and carries
