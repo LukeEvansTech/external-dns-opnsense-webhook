@@ -228,8 +228,8 @@ Algorithm:
   sets it to empty. `UpdateOld` is not consulted: the snapshot, not the plan,
   is the source of truth for what exists. Names (section 6.3) and TXT targets
   (section 6.4's TXT rule) are validated here and an invalid one fails that
-  endpoint before any write. A TXT row rejected here counts as a failed write of
-  phase 1 below.
+  endpoint before any write. A TXT row rejected here, for its name or its
+  target, counts as a failed write of phase 1 below.
 - **4. Phases**, each drained before the next, names inside a phase spread over
   an `errgroup` with `SetLimit(APPLY_WORKERS)`, every step inside a name
   sequential. That concurrency is orchestration only: the client holds one
@@ -263,10 +263,11 @@ Algorithm:
   failure in phase 1 holds every data key, and any failure in phase 3 holds it.
 
   A held name is tried again whenever external-dns plans it again. That
-  converges by I3 once the cause is gone; a registry value that can never be
-  written (over 255 bytes) keeps its own name unwritten, with an error on every
-  reconcile, until the value changes. No name's failure stops another name,
-  except through the fallback. Errors are collected with `errors.Join`.
+  converges by I3 once the cause is gone; a registry row that can never be
+  written (a value over 255 bytes, or a name 6.3 rejects) keeps its own data
+  name unwritten, with an error on every reconcile, until the row changes. No
+  name's failure stops another name, except through the fallback. Errors are
+  collected with `errors.Join`.
 
   After each phase that wrote, the provider re-reads the table (the same
   consistent paginated read as 6.1, one read per writing phase, so at most
