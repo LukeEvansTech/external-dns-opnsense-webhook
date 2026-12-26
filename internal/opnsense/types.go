@@ -30,6 +30,10 @@ const (
 	// and RFC 1035's character-string limit; they coincide because the
 	// provider only accepts ASCII.
 	maxTXTBytes = 255
+	// maxLabelBytes and maxNameBytes are DNS's limits (RFC 1035) on one label
+	// and on a whole name written as text without its trailing dot.
+	maxLabelBytes = 63
+	maxNameBytes  = 253
 	// maxTTL is the Unbound model's IntegerField ceiling for ttl.
 	maxTTL = 2147483647
 )
