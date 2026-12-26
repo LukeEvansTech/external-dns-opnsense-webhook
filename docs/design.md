@@ -226,9 +226,10 @@ Algorithm:
 - **3. Desired row sets.** Fold the plan into one desired target set per (name,
   type): `Create` and `UpdateNew` set it to the endpoint's targets, `Delete`
   sets it to empty. `UpdateOld` is not consulted: the snapshot, not the plan,
-  is the source of truth for what exists. TXT targets are validated here
-  (section 6.4's TXT rule) and an invalid one fails that endpoint before any
-  write.
+  is the source of truth for what exists. Names (section 6.3) and TXT targets
+  (section 6.4's TXT rule) are validated here and an invalid one fails that
+  endpoint before any write. A TXT row rejected here counts as a failed write of
+  phase 1 below.
 - **4. Phases**, each drained before the next, names inside a phase spread over
   an `errgroup` with `SetLimit(APPLY_WORKERS)`, every step inside a name
   sequential. That concurrency is orchestration only: the client holds one
@@ -333,6 +334,12 @@ Algorithm:
 - A name equal to a configured domain (apex) is rejected with a clear error,
   because the Unbound model requires a hostname.
 - Wildcards: read as-is (hostname `*`); rejected on write in v1 (section 2).
+- A name that is written has no empty label in its host part, no host label over
+  63 bytes and at most 253 bytes in all, and hostname and domain join back to
+  the same name. This holds for source names (6.4, reason `name`) and for
+  registry rows (6.2 step 3); a delete is not checked. The host part of a source
+  name may also hold only letters, digits, `-`, `_` and dots; a registry name is
+  exempt, because its affix is external-dns's setting.
 - Lookups on write always compare joined FQDNs, never the hostname/domain pair,
   so hand-made rows split differently are still found.
 - TTL: the model accepts 0..2147483647. Negative or zero from external-dns
@@ -358,6 +365,9 @@ Algorithm:
   fail the endpoint with an error naming the length and the record, and
   increment `externaldns_webhook_opnsense_txt_invalid_total`; nothing is
   truncated.
+- A source TXT target that contains `heritage=external-dns`, the marker of the
+  registry's own rows, is dropped as `txt` too. Registry rows are not subject to
+  this.
 
 ## 7. Client and transport
 

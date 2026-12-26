@@ -23,6 +23,9 @@ var (
 	ErrApexName = errors.New("opnsense: apex names cannot be host overrides")
 	// ErrWildcard is returned for a wildcard name on write.
 	ErrWildcard = errors.New("opnsense: wildcard overrides are not written in v1")
+	// ErrNameInvalid is returned for a name DNS cannot hold, or whose row would
+	// read back as another name.
+	ErrNameInvalid = errors.New("opnsense: invalid name")
 	// ErrUnsupportedType is returned for a record type the provider cannot write.
 	ErrUnsupportedType = errors.New("opnsense: unsupported record type")
 	// ErrLostWrite is returned when the firewall acknowledged a write that a

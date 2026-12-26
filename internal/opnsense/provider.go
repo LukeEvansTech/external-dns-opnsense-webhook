@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,10 @@ import (
 	"sigs.k8s.io/external-dns/plan"
 	"sigs.k8s.io/external-dns/provider"
 )
+
+// registryMarker is the token external-dns's TXT registry puts into the value of
+// each of its own rows.
+const registryMarker = "heritage=external-dns"
 
 // Provider is the external-dns provider over OPNsense Unbound host overrides.
 type Provider struct {
@@ -130,6 +135,11 @@ func (p *Provider) AdjustEndpoints(in []*endpoint.Endpoint) ([]*endpoint.Endpoin
 // rejects: an endpoint external-dns is allowed to keep desiring but the
 // provider can never create is a plan that never converges, and external-dns
 // would retry it every pass forever.
+//
+// Two checks are stricter than the write path, because they hold for a source
+// but not for the registry, whose rows reach ApplyChanges without passing
+// through here: a name must have plain labels, and a TXT value must not carry
+// the registry's marker.
 func (p *Provider) dropReason(e *endpoint.Endpoint, name string) string {
 	switch {
 	case e.RecordType != recordTypeA && e.RecordType != recordTypeAAAA && e.RecordType != recordTypeTXT:
@@ -141,20 +151,23 @@ func (p *Provider) dropReason(e *endpoint.Endpoint, name string) string {
 	case isWildcard(name):
 		return metrics.DropReasonWildcard
 	}
-	if _, _, err := splitName(name, p.cfg.Domains); err != nil {
-		switch {
-		case errors.Is(err, ErrApexName):
-			return metrics.DropReasonApex
-		case errors.Is(err, ErrNameOutsideDomains):
-			return metrics.DropReasonDomain
-		default:
-			return metrics.DropReasonName
-		}
+	host, domain, err := splitName(name, p.cfg.Domains)
+	switch {
+	case errors.Is(err, ErrApexName):
+		return metrics.DropReasonApex
+	case errors.Is(err, ErrNameOutsideDomains):
+		return metrics.DropReasonDomain
+	case err != nil, !hasPlainLabels(host), checkName(name, host, domain) != nil:
+		return metrics.DropReasonName
 	}
 	if e.RecordType == recordTypeTXT {
 		for _, t := range e.Targets {
-			if _, err := validateTXT(t); err != nil {
+			bare, err := validateTXT(t)
+			if err != nil {
 				metrics.Get().TXTInvalidTotal.WithLabelValues(metrics.ProviderName).Inc()
+				return metrics.DropReasonTXT
+			}
+			if strings.Contains(bare, registryMarker) {
 				return metrics.DropReasonTXT
 			}
 		}
