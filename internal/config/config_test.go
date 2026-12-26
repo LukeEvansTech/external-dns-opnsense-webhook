@@ -63,6 +63,9 @@ func TestInit_Defaults(t *testing.T) {
 	if cfg.HealthServerAddr != ":8080" {
 		t.Errorf("HealthServerAddr = %q, want :8080", cfg.HealthServerAddr)
 	}
+	if cfg.ServerMaxBodyBytes != 16<<20 {
+		t.Errorf("ServerMaxBodyBytes = %d, want 16 MiB", cfg.ServerMaxBodyBytes)
+	}
 }
 
 func TestInit_ParseErrorPropagates(t *testing.T) {

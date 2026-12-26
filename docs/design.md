@@ -108,7 +108,7 @@ non-zero before the server starts.
 | `OPNSENSE_RECONFIGURE_TIMEOUT`                                                                        | `45s`                          | `service/reconfigure` stops and starts Unbound and waits up to 10 s for the pid.                                                                                                                                           |
 | `OPNSENSE_APPLY_TIMEOUT`                                                                              | `120s`                         | Budget for the converge phases of one `ApplyChanges`; the trailing reconfigure runs on its own `OPNSENSE_RECONFIGURE_TIMEOUT`, so one apply can take up to their sum. Detached from the request context (section 6.2).     |
 | `SERVER_HOST` / `SERVER_PORT`                                                                         | `localhost` / `8888`           | Webhook API, loopback only; external-dns reaches it inside the pod.                                                                                                                                                        |
-| `SERVER_READ_TIMEOUT` / `SERVER_READ_HEADER_TIMEOUT` / `SERVER_WRITE_TIMEOUT` / `SERVER_IDLE_TIMEOUT` | `60s` / `5s` / `180s` / `120s` | Write timeout exceeds the apply budget plus one reconfigure so a long batch is never cut off by the server; the binary refuses to start otherwise. 64 KiB headers, 5 MiB body.                                             |
+| `SERVER_READ_TIMEOUT` / `SERVER_READ_HEADER_TIMEOUT` / `SERVER_WRITE_TIMEOUT` / `SERVER_IDLE_TIMEOUT` | `60s` / `5s` / `180s` / `120s` | Write timeout exceeds the apply budget plus one reconfigure so a long batch is never cut off by the server; the binary refuses to start otherwise. 64 KiB headers, 16 MiB body.                                            |
 | `HEALTH_SERVER_ADDR`                                                                                  | `:8080`                        | `/healthz`, `/readyz`, `/metrics` on all interfaces. The external-dns chart's `http-webhook` container port is 8080, so kubelet probes and the ServiceMonitor land here. `/healthz` and `/readyz` are also served on 8888. |
 | `READINESS_CACHE_TTL`                                                                                 | `30s`                          |                                                                                                                                                                                                                            |
 | `LOG_LEVEL` / `LOG_FORMAT`                                                                            | `info` / `json`                | `text` for humans.                                                                                                                                                                                                         |
@@ -152,8 +152,15 @@ Required OPNsense privileges for the API user:
 Unchanged from the UniFi adapter: `GET /` negotiates
 `application/external.dns.webhook+json;version=1` and returns the domain
 filter; `GET /records`; `POST /records` with `plan.Changes`, 204 on success;
-`POST /adjustendpoints`; strict media-type validation (406/415/400/413). Built
+`POST /adjustendpoints`; strict media-type validation (406/415/400). Built
 against `sigs.k8s.io/external-dns v0.22.x` types only.
+
+A body over `SERVER_MAX_BODY_BYTES` is answered with 503. external-dns treats
+500 to 510 as a soft error that it logs and retries on its next pass, and exits
+on any other failure (`provider/webhook/webhook.go` and
+`controller/controller.go`, v0.24.0). The `/adjustendpoints` array is decoded
+one element at a time, and an endpoint over 256 targets or 64 KiB of JSON is
+dropped on its own with the reason `size`, before the drops in section 6.4.
 
 ## 6. Provider semantics
 
@@ -338,7 +345,8 @@ Algorithm:
   A/AAAA/TXT), `wildcard`, `set-identifier` (the provider has no set
   identifiers), `apex` (name equals a configured domain), `domain` (outside
   `OPNSENSE_DOMAINS`), `name` (any other split failure), `txt` (a source TXT
-  target failing the TXT rule below).
+  target failing the TXT rule below), `size` (over a per-endpoint limit,
+  section 5).
 - TXT rule (applied here for source TXT endpoints and again in 6.2 step 3 for
   registry rows, which do not pass through this call): exactly one pair of
   surrounding double quotes, a single character-string (no `"a" "b"`

@@ -22,9 +22,20 @@ const (
 
 	endpointTypeAccept      = "accept"
 	endpointTypeContentType = "content-type"
+
+	// maxEndpointBytes and maxEndpointTargets bound one element of an
+	// /adjustendpoints request. Both are far above real use, because dropping
+	// an endpoint that is already published makes external-dns plan its delete.
+	// 64 KiB is the most a DNS message can carry, and every target is a
+	// host-override row of its own.
+	maxEndpointBytes   = 64 << 10
+	maxEndpointTargets = 256
 )
 
-var errMissingHeader = errors.New("missing required header")
+var (
+	errMissingHeader    = errors.New("missing required header")
+	errNotEndpointArray = errors.New("want a JSON array of endpoints")
+)
 
 // Webhook adapts the external-dns provider.Provider interface to the
 // HTTP-based ExternalDNS webhook protocol.
@@ -97,12 +108,14 @@ func (p *Webhook) AdjustEndpoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	endpoints, ok := decodeBody[[]*endpoint.Endpoint](w, r, "/adjustendpoints")
-	if !ok {
+	endpoints, err := decodeEndpoints(r)
+	if err != nil {
+		writeDecodeError(w, r, "/adjustendpoints", err)
+
 		return
 	}
 
-	endpoints, err := p.provider.AdjustEndpoints(endpoints)
+	endpoints, err = p.provider.AdjustEndpoints(endpoints)
 	if err != nil {
 		requestLog(r).Error("adjusting endpoints", "error", err)
 		w.Header().Set(contentTypeHeader, contentTypePlaintext)
@@ -174,25 +187,80 @@ func validateMediaHeader(
 }
 
 // decodeBody decodes the JSON request body into T. On failure it writes the
-// appropriate error response — 413 when the configured body-size limit was
-// exceeded, 400 otherwise (counting the JSON error against route's endpoint
-// label) — and returns ok=false so the caller can simply return. It centralises
-// the decode handling shared by ApplyChanges and AdjustEndpoints.
+// error response (see writeDecodeError) and returns ok=false so the caller can
+// simply return.
 func decodeBody[T any](w http.ResponseWriter, r *http.Request, route string) (T, bool) {
 	var v T
 	if err := json.NewDecoder(r.Body).Decode(&v); err != nil {
-		if isBodyTooLarge(err) {
-			writePlainError(w, r, http.StatusRequestEntityTooLarge, "request body too large")
-
-			return v, false
-		}
-		metrics.Get().HTTPJSONErrorsTotal.WithLabelValues(metrics.ProviderName, route).Inc()
-		writePlainError(w, r, http.StatusBadRequest, fmt.Sprintf("error decoding request body: %v", err))
+		writeDecodeError(w, r, route, err)
 
 		return v, false
 	}
 
 	return v, true
+}
+
+// decodeEndpoints decodes the endpoint array of an /adjustendpoints request one
+// element at a time and drops an element over the per-endpoint limits, so that
+// one large record set does not cost the rest of the batch.
+func decodeEndpoints(r *http.Request) ([]*endpoint.Endpoint, error) {
+	dec := json.NewDecoder(r.Body)
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if tok == nil {
+		// external-dns encodes an empty desired set as null.
+		return nil, nil
+	}
+	if tok != json.Delim('[') {
+		return nil, errNotEndpointArray
+	}
+
+	out := []*endpoint.Endpoint{}
+	for dec.More() {
+		start := dec.InputOffset()
+		e := &endpoint.Endpoint{}
+		if err := dec.Decode(e); err != nil {
+			return nil, err
+		}
+		size := dec.InputOffset() - start
+		if size > maxEndpointBytes || len(e.Targets) > maxEndpointTargets {
+			metrics.Get().EndpointsDroppedTotal.WithLabelValues(metrics.ProviderName, metrics.DropReasonSize).Inc()
+			requestLog(r).Warn("dropping endpoint over the per-endpoint limits",
+				"name", fmt.Sprintf("%.253s", e.DNSName),
+				"type", e.RecordType,
+				"reason", metrics.DropReasonSize,
+				"bytes", size,
+				"targets", len(e.Targets),
+			)
+
+			continue
+		}
+		out = append(out, e)
+	}
+	// Reports what ended the loop when that was not the closing bracket.
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+
+	return out, nil
+}
+
+// writeDecodeError answers a request whose body could not be decoded: 503 when
+// the configured body-size limit was exceeded, 400 otherwise (counting the JSON
+// error against route's endpoint label). external-dns treats 500 to 510 as a
+// soft error that it logs and retries on its next pass, and exits on any other
+// failure status, so an oversized body must not be answered with 413.
+func writeDecodeError(w http.ResponseWriter, r *http.Request, route string, err error) {
+	if tooLarge, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		requestLog(r).Error("request body exceeds SERVER_MAX_BODY_BYTES", "limit", tooLarge.Limit)
+		writePlainError(w, r, http.StatusServiceUnavailable, "request body too large")
+
+		return
+	}
+	metrics.Get().HTTPJSONErrorsTotal.WithLabelValues(metrics.ProviderName, route).Inc()
+	writePlainError(w, r, http.StatusBadRequest, fmt.Sprintf("error decoding request body: %v", err))
 }
 
 // writeJSON encodes v as the versioned-media-type response shared by the
@@ -219,12 +287,4 @@ func writePlainError(w http.ResponseWriter, r *http.Request, status int, msg str
 
 func requestLog(r *http.Request) *slog.Logger {
 	return slog.With("method", r.Method, "path", r.URL.Path)
-}
-
-// isBodyTooLarge reports whether err comes from a MaxBytesReader having been
-// exceeded — used by the POST handlers to map decode failures to 413.
-func isBodyTooLarge(err error) bool {
-	_, ok := errors.AsType[*http.MaxBytesError](err)
-
-	return ok
 }
