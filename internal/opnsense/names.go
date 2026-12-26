@@ -74,6 +74,26 @@ func splitName(name string, domains []string) (string, string, error) {
 	return host, best, nil
 }
 
+// hasPlainLabels reports whether every label of a normalised host part is
+// non-empty and holds only ASCII letters, digits, "-" and "_". Underscores are
+// for service labels such as _acme-challenge; a wildcard is not a plain label.
+//
+// It is for names a source asks for. splitName does not apply it, because it
+// also splits the names external-dns's registry builds, and their affix is an
+// external-dns setting that may hold other characters.
+func hasPlainLabels(host string) bool {
+	for label := range strings.SplitSeq(host, ".") {
+		if label == "" || strings.ContainsFunc(label, notPlainRune) {
+			return false
+		}
+	}
+	return true
+}
+
+func notPlainRune(r rune) bool {
+	return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' && r != '_'
+}
+
 // isWildcard reports whether a name carries a wildcard label.
 func isWildcard(name string) bool { return strings.Contains(name, "*") }
 

@@ -64,6 +64,7 @@ func TestProvider_AdjustEndpointsReasons(t *testing.T) {
 		{"wildcard", ep("*.example.com", "A", 0, "192.0.2.1")},
 		{"apex", ep("example.com", "A", 0, "192.0.2.1")},
 		{"domain", ep("host.other.org", "A", 0, "192.0.2.1")},
+		{"name", ep("a..example.com", "A", 0, "192.0.2.1")},
 		{"txt", ep("bad.example.com", "TXT", 0, `"has\"quote"`)},
 		{"", ep("good.example.com", "A", 0, "192.0.2.1")},
 		{"", ep("good.example.com", "TXT", 0, `"ok"`)},
@@ -86,6 +87,141 @@ func TestProvider_AdjustEndpointsReasons(t *testing.T) {
 				t.Errorf("kept %d endpoints, want %d", len(out), want)
 			}
 		})
+	}
+}
+
+// TestProvider_SourceNameShapes pins which host names a source may ask for. A
+// kept name is also written and read back, because external-dns only converges
+// on a name the table returns as it was asked for.
+func TestProvider_SourceNameShapes(t *testing.T) {
+	cases := []struct {
+		name    string
+		dnsName string
+		want    string
+		reason  string
+	}{
+		{"one label", "app.example.com", "app.example.com", ""},
+		{"several labels", "a.b.example.com", "a.b.example.com", ""},
+		{"longest domain", "app.internal.example.com", "app.internal.example.com", ""},
+		{"upper case", "App.Example.COM", "app.example.com", ""},
+		{"trailing dot", "app.example.com.", "app.example.com", ""},
+		{"surrounding space", " app.example.com ", "app.example.com", ""},
+		{"digits and hyphens", "192-0-2-1.example.com", "192-0-2-1.example.com", ""},
+		{"outer hyphens", "-app-.example.com", "-app-.example.com", ""},
+		{"underscore label", "_acme-challenge.app.example.com", "_acme-challenge.app.example.com", ""},
+		{"punycode", "xn--fiq228c.example.com", "xn--fiq228c.example.com", ""},
+		{"registry prefix", "k8s.main.a-app.example.com", "k8s.main.a-app.example.com", ""},
+		{"registry suffix", "app-a-txt.example.com", "app-a-txt.example.com", ""},
+
+		{"empty last label", "a..example.com", "", "name"},
+		{"only empty labels", "..example.com", "", "name"},
+		{"leading dot", ".example.com", "", "name"},
+		{"two empty labels", "a...example.com", "", "name"},
+		{"empty inner label", "a..b.example.com", "", "name"},
+		{"space in label", "router .example.com", "", "name"},
+		{"slash", "a/b.example.com", "", "name"},
+		{"quote", `a"b.example.com`, "", "name"},
+		{"non-ascii", "café.example.com", "", "name"},
+
+		{"wildcard", "*.example.com", "", "wildcard"},
+		{"inner wildcard", "a.*.example.com", "", "wildcard"},
+		{"no domain", "app", "", "domain"},
+		{"apex", "example.com", "", "apex"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fake.New(t)
+			p := testProvider(t, f)
+			// Not built with the endpoint constructor, which trims the dot.
+			in := &endpoint.Endpoint{DNSName: tc.dnsName, RecordType: "A", Targets: endpoint.Targets{"192.0.2.1"}}
+			if got := p.dropReason(in, normaliseName(in.DNSName)); got != tc.reason {
+				t.Fatalf("dropReason = %q, want %q", got, tc.reason)
+			}
+			out, err := p.AdjustEndpoints([]*endpoint.Endpoint{in})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.reason != "" {
+				if len(out) != 0 {
+					t.Errorf("kept %v", out)
+				}
+				return
+			}
+			if len(out) != 1 || out[0].DNSName != tc.want {
+				t.Fatalf("adjusted = %v, want %s", out, tc.want)
+			}
+			if err := p.ApplyChanges(context.Background(), &plan.Changes{Create: out}); err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			got, err := p.Records(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].DNSName != tc.want {
+				t.Errorf("records = %v, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestProvider_SourceTXTMarker covers TXT values from a source: one that
+// carries the registry's marker is dropped however it is quoted, and one that
+// only resembles it is kept.
+func TestProvider_SourceTXTMarker(t *testing.T) {
+	cases := []struct {
+		name    string
+		targets []string
+		reason  string
+	}{
+		{"registry value", []string{label}, "txt"},
+		{"marker alone", []string{`"heritage=external-dns"`}, "txt"},
+		{"marker after other text", []string{`"note=1,heritage=external-dns,external-dns/owner=main"`}, "txt"},
+		{"second target", []string{`"ok"`, label}, "txt"},
+		{"no quotes", []string{stripTXTQuotes(label)}, "txt"},
+		{"two pairs of quotes", []string{`"` + label + `"`}, "txt"},
+		{"escaped quotes", []string{`"\"heritage=external-dns\""`}, "txt"},
+		{"split string", []string{`"heritage=" "external-dns"`}, "txt"},
+
+		{"spf", []string{`"v=spf1 -all"`}, ""},
+		{"names external-dns", []string{`"managed by external-dns"`}, ""},
+		{"other heritage", []string{`"heritage=other"`}, ""},
+		{"owner without marker", []string{`"external-dns/owner=main"`}, ""},
+	}
+	p := testProvider(t, fake.New(t))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := ep("t.example.com", "TXT", 0, tc.targets...)
+			if got := p.dropReason(e, e.DNSName); got != tc.reason {
+				t.Errorf("dropReason = %q, want %q", got, tc.reason)
+			}
+		})
+	}
+}
+
+// TestProvider_RegistryRowsSkipSourceChecks holds the other side of the source
+// checks: rows the registry adds to a plan go straight to ApplyChanges, and
+// neither their value nor their affix may be refused there, on create or on
+// delete.
+func TestProvider_RegistryRowsSkipSourceChecks(t *testing.T) {
+	f := fake.New(t)
+	p := testProvider(t, f)
+	rows := func() []*endpoint.Endpoint {
+		return []*endpoint.Endpoint{
+			ep("app.example.com", "A", 0, "192.0.2.1"),
+			ep("k8s:a-app.example.com", "TXT", 0, label),
+		}
+	}
+	if err := p.ApplyChanges(context.Background(), &plan.Changes{Create: rows()}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if a, txt := rowsByKind(f); len(a) != 1 || len(txt) != 1 || txt[0].TXTData != stripTXTQuotes(label) {
+		t.Fatalf("after create: A=%+v TXT=%+v; want both rows", a, txt)
+	}
+	if err := p.ApplyChanges(context.Background(), &plan.Changes{Delete: rows()}); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if n := len(f.Rows()); n != 0 {
+		t.Errorf("rows after delete = %d, want 0", n)
 	}
 }
 
