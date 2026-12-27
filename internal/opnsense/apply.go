@@ -1,16 +1,17 @@
 package opnsense
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/LukeEvansTech/external-dns-opnsense-webhook/internal/metrics"
-	"golang.org/x/sync/errgroup"
 	"sigs.k8s.io/external-dns/endpoint"
 	"sigs.k8s.io/external-dns/plan"
 )
@@ -20,6 +21,9 @@ import (
 // and domain are the key's name split against the configured domains, done
 // once here so the converge path never has to repeat it.
 type desiredSet struct {
+	// pending belongs to this key's worker until the round drains.
+	pending []rowMutation
+
 	key     rowKey
 	host    string
 	domain  string
@@ -33,7 +37,8 @@ type desiredSet struct {
 	// back. The remove phase then leaves the key's surplus rows alone:
 	// dropping them would shrink a record set the plan meant to grow or
 	// replace, and could leave the name resolving to nothing.
-	failed bool
+	failed     bool
+	createOnly bool
 }
 
 type convergeMode int
@@ -321,10 +326,35 @@ func (r *applyRun) retarget(k rowKey, row *hostRow, f hostFields) error {
 	return nil
 }
 
+// addTargets collects the desired rows of a create or update. Deletes
+// leave the set empty, even when the original had many targets.
+func (set *desiredSet) addTargets(targets endpoint.Targets) error {
+	if len(targets) == 0 {
+		return errors.New("no targets")
+	}
+	for _, t := range targets {
+		switch set.key.rr {
+		case recordTypeA, recordTypeAAAA:
+			set.targets[t] = struct{}{}
+		case recordTypeTXT:
+			bare, err := validateTXT(t)
+			if err != nil {
+				metrics.Get().TXTInvalidTotal.WithLabelValues(metrics.ProviderName).Inc()
+				return err
+			}
+			set.targets[bare] = struct{}{}
+		default:
+			return ErrUnsupportedType
+		}
+	}
+	return nil
+}
+
 // foldChanges turns the plan into one desired set per key. Create and
 // UpdateNew define the set, Delete empties it; UpdateOld describes the state
 // being replaced and is read from the snapshot instead. Endpoints that fail
-// validation are reported and skipped; nothing else in the plan is affected.
+// validation are reported and skipped. An oversized write invalidates its
+// entire key, including an earlier delete.
 //
 // The third return is the TXT add/set phase's gate, already holding the data
 // names of every TXT row whose name or target cannot be written. Those keys
@@ -341,88 +371,69 @@ func (p *Provider) foldChanges(changes *plan.Changes) (map[rowKey]*desiredSet, [
 	txtGate := newGate()
 	var errs []error
 
-	define := func(e *endpoint.Endpoint, empty bool) {
+	// Invalidating a key discards every earlier definition, including
+	// the names merged from otherwise identical registry writes.
+	discard := func(k rowKey) {
+		if prev := sets[k]; prev != nil && isTXT(k.rr) && len(prev.targets) > 0 {
+			txtGate.block(prev.dataNames)
+		}
+		delete(sets, k)
+		conflicted[k] = true
+	}
+	define := func(e *endpoint.Endpoint, op string) {
+		empty := op == changeDelete
 		name := normaliseName(e.DNSName)
+		k := rowKey{name: name, rr: e.RecordType}
+		names := dataNamesOf(e, name)
 		host, domain, err := splitName(name, p.cfg.Domains)
+		if !empty && len(e.Targets) > maxEndpointTargets {
+			discard(k)
+			err = fmt.Errorf("more than %d targets", maxEndpointTargets)
+		}
 		if err == nil && !empty {
 			err = checkName(name, host, domain)
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s %s: %w", e.RecordType, name, err))
-			if !empty && isTXT(e.RecordType) {
-				txtGate.block(dataNamesOf(e, name))
+			if err == nil && (e.RecordType == recordTypeA || e.RecordType == recordTypeAAAA) &&
+				!hasPlainAddressLabels(e.DNSName, host) {
+				err = fmt.Errorf("%w: expected plain host labels", ErrNameInvalid)
 			}
-			return
-		}
-		if !empty && len(e.Targets) == 0 {
-			errs = append(errs, fmt.Errorf("%s %s: no targets", e.RecordType, name))
-			if isTXT(e.RecordType) {
-				txtGate.block(dataNamesOf(e, name))
-			}
-			return
-		}
-		k := rowKey{name: name, rr: e.RecordType}
-		if conflicted[k] {
-			if !empty && isTXT(k.rr) {
-				txtGate.block(dataNamesOf(e, name))
-			}
-			return
 		}
 		set := &desiredSet{
 			key: k, host: host, domain: domain, targets: map[string]struct{}{},
-			ttl: clampTTL(e.RecordTTL), dataNames: dataNamesOf(e, name),
+			ttl: clampTTL(e.RecordTTL), dataNames: names,
 		}
-		for _, t := range e.Targets {
-			if empty {
-				break
-			}
-			switch e.RecordType {
-			case recordTypeA, recordTypeAAAA:
-				set.targets[t] = struct{}{}
-			case recordTypeTXT:
-				bare, terr := validateTXT(t)
-				if terr != nil {
-					metrics.Get().TXTInvalidTotal.WithLabelValues(metrics.ProviderName).Inc()
-					errs = append(errs, fmt.Errorf("TXT %s: %w", name, terr))
-					txtGate.block(set.dataNames)
-					return
-				}
-				set.targets[bare] = struct{}{}
-			default:
-				errs = append(errs, fmt.Errorf("%s %s: %w", e.RecordType, name, ErrUnsupportedType))
-				return
-			}
+		if err == nil && !empty && !conflicted[k] {
+			err = set.addTargets(e.Targets)
 		}
-		if prev, dup := sets[k]; dup {
-			if !sameSet(prev, set) {
-				errs = append(errs, fmt.Errorf("%s %s: the plan describes this record two ways", e.RecordType, name))
-				// A conflict discards both definitions. Only writes
-				// (non-empty target sets) were to establish ownership.
-				if isTXT(k.rr) {
-					if len(prev.targets) != 0 {
-						txtGate.block(prev.dataNames)
-					}
-					if !empty {
-						txtGate.block(set.dataNames)
-					}
-				}
-				delete(sets, k)
-				conflicted[k] = true
-				return
-			}
-			set.dataNames = mergeDataNames(prev.dataNames, set.dataNames)
+		prev := sets[k]
+		if err == nil && prev != nil && !sameSet(prev, set) {
+			discard(k)
+			err = errors.New("the plan describes this record two ways")
 		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s %s: %w", e.RecordType, name, err))
+		}
+		if err != nil || conflicted[k] {
+			if !empty && isTXT(k.rr) {
+				txtGate.block(names)
+			}
+			return
+		}
+		if prev != nil {
+			set.dataNames = mergeDataNames(prev.dataNames, names)
+		}
+		// Identical definitions can include an explicit update.
+		set.createOnly = op == changeCreate && (prev == nil || prev.createOnly)
 		sets[k] = set
 	}
 
 	for _, e := range changes.Delete {
-		define(e, true)
+		define(e, changeDelete)
 	}
 	for _, e := range changes.Create {
-		define(e, false)
+		define(e, changeCreate)
 	}
 	for _, e := range changes.UpdateNew {
-		define(e, false)
+		define(e, changeUpdate)
 	}
 	return sets, errs, txtGate
 }
@@ -457,7 +468,16 @@ func (p *Provider) apply(ctx context.Context, changes *plan.Changes) error {
 	for k := range sets {
 		keys = append(keys, k)
 	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i].name < keys[j].name })
+	slices.SortFunc(keys, func(a, b rowKey) int {
+		return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.rr, b.rr))
+	})
+	resources := applyResources(changes)
+	addCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok && plansRemoval(snap, sets) {
+		var cancel context.CancelFunc
+		addCtx, cancel = context.WithDeadline(ctx, deadline.Add(-p.cfg.ApplyTimeout/removalShare))
+		defer cancel()
+	}
 
 	gates := [len(applyPhases)]*gate{}
 	for i := range gates {
@@ -498,22 +518,14 @@ func (p *Provider) apply(ctx context.Context, changes *plan.Changes) error {
 			slog.Warn(ph.skip, "failures", gates[ph.gatedOn].failures, "held", held, "keys", held+len(selected))
 		}
 		run.startPhase(gates[i])
-		g, gctx := errgroup.WithContext(ctx)
-		g.SetLimit(p.cfg.ApplyWorkers)
-		for _, set := range selected {
-			g.Go(func() error {
-				if cerr := p.converge(gctx, run, set, ph.mode); cerr != nil {
-					run.fail(set, cerr)
-				}
-				return nil
-			})
+		phaseCtx := ctx
+		if ph.mode == modeAddSet {
+			phaseCtx = addCtx
 		}
-		// Every goroutine returns nil: one key's failure must not cancel the
-		// others, and the errors are collected rather than propagated.
-		_ = g.Wait()
+		p.runRounds(phaseCtx, run, selected, resources, ph.mode)
 		// A write the firewall acknowledged but did not keep counts against
 		// this phase like a rejected one, so the same gate protects the next.
-		p.verifyPhase(ctx, run)
+		p.verifyPhase(phaseCtx, run)
 	}
 
 	// A write attempt, committed or not, means saved and served may differ; so
@@ -534,8 +546,8 @@ func (p *Provider) apply(ctx context.Context, changes *plan.Changes) error {
 // proof the write landed. Each lost write is logged, counted, and recorded
 // against its key as a failure, which is what lets the phase's gate and the
 // remove phases treat it like a rejected write; the rows that did land are
-// still reconfigured. The read is a safety net, not a gate: if it fails, that
-// is logged and the apply carries on.
+// still reconfigured. A read cut short by the phase deadline leaves the
+// affected keys incomplete. Other read errors remain best effort.
 //
 // A present row is compared on exactly the fields addSet compares when it
 // decides a row needs no write, so a row this accepts is one the next apply
@@ -547,6 +559,11 @@ func (p *Provider) verifyPhase(ctx context.Context, run *applyRun) {
 	}
 	snap, err := p.client.Snapshot(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			for _, w := range writes {
+				run.fail(run.sets[w.key], fmt.Errorf("verify %s %s: %w", w.key.rr, w.key.name, ctx.Err()))
+			}
+		}
 		slog.Error("post-phase verification read failed; lost writes cannot be detected this cycle", "writes", len(writes), "error", err)
 		metrics.Get().VerifyReadsFailedTotal.WithLabelValues(metrics.ProviderName).Inc()
 		return
@@ -595,8 +612,11 @@ func (r *hostRow) differsFrom(want hostFields) string {
 	return ""
 }
 
-// converge brings one key's rows towards its desired set in the given mode.
+// converge plans a key once per phase and executes at most one mutation.
 func (p *Provider) converge(ctx context.Context, run *applyRun, set *desiredSet, mode convergeMode) error {
+	if len(set.pending) != 0 {
+		return p.writeNext(ctx, run, set, mode)
+	}
 	existing := run.rows(set.key)
 	if mode == modeRemove {
 		return p.removeSurplus(ctx, run, set, existing)
@@ -604,10 +624,32 @@ func (p *Provider) converge(ctx context.Context, run *applyRun, set *desiredSet,
 	return p.addSet(ctx, run, set, existing)
 }
 
+// A registry create may refresh an orphan. A plain TXT create has no
+// authority to replace a registry row, even if another row already matches.
+func (set *desiredSet) conflictsWithRegistry(existing []*hostRow) bool {
+	if !set.createOnly || !isTXT(set.key.rr) {
+		return false
+	}
+	for target := range set.targets {
+		if strings.Contains(target, registryMarker) {
+			return false
+		}
+	}
+	for _, row := range existing {
+		if strings.Contains(row.bareTarget(), registryMarker) {
+			return true
+		}
+	}
+	return false
+}
+
 // addSet makes every desired target present: rows already carrying one are
 // brought into line, rows the plan no longer wants are reused for the targets
 // that have none, and only what is still missing is created.
 func (p *Provider) addSet(ctx context.Context, run *applyRun, set *desiredSet, existing []*hostRow) error {
+	if set.conflictsWithRegistry(existing) {
+		return fmt.Errorf("create TXT %s: existing registry row conflicts with the requested value", set.key.name)
+	}
 	byTarget := make(map[string]*hostRow, len(existing))
 	for _, r := range existing {
 		byTarget[r.bareTarget()] = r
@@ -623,9 +665,7 @@ func (p *Provider) addSet(ctx context.Context, run *applyRun, set *desiredSet, e
 		if r.ttlValue() == set.ttl && r.Description == f.Description && r.AddPTR == f.AddPTR {
 			continue
 		}
-		if err := p.setRow(ctx, run, set.key, r, f, t); err != nil {
-			return err
-		}
+		set.pending = append(set.pending, rowMutation{row: r, target: t})
 	}
 
 	// A target with no row takes over a row the plan no longer wants before a
@@ -654,17 +694,14 @@ func (p *Provider) addSet(ctx context.Context, run *applyRun, set *desiredSet, e
 		}
 	}
 	reused := min(len(missing), len(surplus))
-	for i := range reused {
-		if err := p.setRow(ctx, run, set.key, surplus[i], p.fields(set, missing[i]), missing[i]); err != nil {
-			return err
+	for i, t := range missing {
+		change := rowMutation{target: t}
+		if i < reused {
+			change.row = surplus[i]
 		}
+		set.pending = append(set.pending, change)
 	}
-	for _, t := range missing[reused:] {
-		if err := p.createRow(ctx, run, set.key, p.fields(set, t), t); err != nil {
-			return err
-		}
-	}
-	return nil
+	return p.writeNext(ctx, run, set, modeAddSet)
 }
 
 // removeSurplus deletes the key's rows the desired set no longer names.
@@ -682,24 +719,51 @@ func (p *Provider) removeSurplus(ctx context.Context, run *applyRun, set *desire
 		if _, keep := set.targets[r.bareTarget()]; keep {
 			continue
 		}
-		if hasEnabledChildren(r) {
-			metrics.Get().DeleteBlockedTotal.WithLabelValues(metrics.ProviderName).Inc()
-			return fmt.Errorf("delete %s %s (%s): %w", set.key.rr, set.key.name, r.UUID, ErrAliasChildren)
-		}
-		run.markWrite()
-		deleted, err := p.client.DelHostOverride(ctx, r.UUID)
-		if err != nil {
-			return fmt.Errorf("delete %s %s (%s): %w", set.key.rr, set.key.name, r.UUID, err)
-		}
-		run.removeRow(set.key, r.UUID)
-		run.record(changeDelete, set.key, r.UUID, hostFields{})
-		if deleted {
-			metrics.Get().RecordChange(changeDelete, set.key.rr)
-			slog.Info("deleted override", "name", set.key.name, "type", set.key.rr, "target", r.bareTarget(), "uuid", r.UUID)
-			continue
-		}
-		slog.Info("override already gone", "name", set.key.name, "type", set.key.rr, "uuid", r.UUID)
+		set.pending = append(set.pending, rowMutation{row: r})
 	}
+	return p.writeNext(ctx, run, set, modeRemove)
+}
+
+// rowMutation holds a stable row pointer for a set or delete, nil for an add.
+type rowMutation struct {
+	row    *hostRow
+	target string
+}
+
+func (p *Provider) writeNext(ctx context.Context, run *applyRun, set *desiredSet, mode convergeMode) error {
+	if len(set.pending) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	next := set.pending[0]
+	set.pending = set.pending[1:]
+	r := next.row
+	if mode == modeAddSet {
+		fields := p.fields(set, next.target)
+		if r == nil {
+			return p.createRow(ctx, run, set.key, fields, next.target)
+		}
+		return p.setRow(ctx, run, set.key, r, fields, next.target)
+	}
+	if hasEnabledChildren(r) {
+		metrics.Get().DeleteBlockedTotal.WithLabelValues(metrics.ProviderName).Inc()
+		return fmt.Errorf("delete %s %s (%s): %w", set.key.rr, set.key.name, r.UUID, ErrAliasChildren)
+	}
+	run.markWrite()
+	deleted, err := p.client.DelHostOverride(ctx, r.UUID)
+	if err != nil {
+		return fmt.Errorf("delete %s %s (%s): %w", set.key.rr, set.key.name, r.UUID, err)
+	}
+	run.removeRow(set.key, r.UUID)
+	run.record(changeDelete, set.key, r.UUID, hostFields{})
+	if deleted {
+		metrics.Get().RecordChange(changeDelete, set.key.rr)
+		slog.Info("deleted override", "name", set.key.name, "type", set.key.rr, "target", r.bareTarget(), "uuid", r.UUID)
+		return nil
+	}
+	slog.Info("override already gone", "name", set.key.name, "type", set.key.rr, "uuid", r.UUID)
 	return nil
 }
 

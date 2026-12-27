@@ -25,9 +25,9 @@ Success looks like:
   response under 64 KiB, and never returns a partial table.
 - `GET /records` answers external-dns inside its 5 s default read timeout at
   the current table size, and the deployment raises that timeout anyway.
-- A failed write, a lost response or a failed reconfigure converges on a later
-  reconcile without manual repair and without touching unrelated rows (the
-  invariants in section 6.2).
+- Replanned writes and pending reconfigures converge on a later reconcile
+  without touching unrelated rows (section 6.2). Section 12 covers retained
+  registry rows that the planner no longer sees.
 - Zero fatal log lines from external-dns over a week that are attributable to
   the sidecar.
 
@@ -228,11 +228,17 @@ Algorithm:
   sets it to empty. `UpdateOld` is not consulted: the snapshot, not the plan,
   is the source of truth for what exists. Names (section 6.3) and TXT targets
   (section 6.4's TXT rule) are validated here and an invalid one fails that
-  endpoint before any write. A TXT row rejected here, for its name or its
-  target, counts as a failed write of phase 1 below.
+  endpoint before any write. Rejected TXT writes count as failures of
+  phase 1, including all definitions discarded for a conflict or an oversized
+  target set. Rejected data deletes count as failures of phase 3.
 - **4. Phases**, each drained before the next, names inside a phase spread over
-  an `errgroup` with `SetLimit(APPLY_WORKERS)`, every step inside a name
-  sequential. That concurrency is orchestration only: the client holds one
+  an `errgroup` with `SetLimit(APPLY_WORKERS)`. Each key plans its row
+  changes once per phase. A round takes at most one mutation from each key,
+  interleaving resources and using the associated data name for registry
+  rows without a resource label. The next round waits for all workers.
+  If surplus will remain after row reuse, additions and their verification
+  end a quarter of the apply timeout before the original deadline. Removals
+  retain that deadline. The client holds one
   mutex across every `addHostOverride`, `setHostOverride` and
   `delHostOverride`, so the firewall never sees two mutating calls at once
   whatever `APPLY_WORKERS` is. OPNsense's config save is load-modify-write with
@@ -278,12 +284,12 @@ Algorithm:
   `description`, `addptr`), a deleted row is gone. A write the firewall
   acknowledged but did not keep is logged at error with name, type and uuid,
   counted in `externaldns_webhook_opnsense_lost_writes_total{operation}`, and
-  recorded as that name's failure in the phase, so the gate above holds for the
-  phases after it: a lost registry TXT blocks its data creates, a lost data
-  delete keeps its registry row. `ApplyChanges` returns an error naming the
-  write, and the next reconcile converges by I3. The rows that did land are
-  still reconfigured. The read is a safety net, not a gate: if it fails, that
-  is logged and the apply carries on.
+  recorded against the affected name. A lost registry TXT blocks its data
+  creates and a lost data delete keeps its registry row. `ApplyChanges` returns
+  an error naming the write. The rows that did land are still reconfigured.
+  A verification read interrupted by the phase deadline marks its keys
+  incomplete so removal keeps their remaining rows. Other read failures
+  are logged and the apply carries on.
 
 - **5. Deletes never cascade silently.** `delHostOverride` deletes the row's
   aliases with it, so a row with any enabled `_children` is never deleted by
@@ -318,7 +324,8 @@ Algorithm:
   heuristic for this check only, never an ownership signal.
 - **9. Return.** Any error becomes a 500 whose body is the joined message (the
   webhook adapter writes it, so it reaches external-dns's log); external-dns
-  re-plans on its next cycle and, by I3, converges. A repair reconfigure from
+  re-plans on its next cycle. I3 covers writes in the new plan. See section
+  12 for registry rows omitted from later plans. A repair reconfigure from
   `Records()` and the trailing reconfigure of an apply share one mutex, so at
   most one reconfigure is in flight.
 
@@ -350,13 +357,19 @@ Algorithm:
 ### 6.4 AdjustEndpoints()
 
 - Lower-case names, trim trailing dots, clamp TTL as in 6.3.
+- Limit each endpoint to 256 targets (`size`), including direct creates and
+  replacements at fold time. Deletes remain possible. Report groups over
+  `OPNSENSE_MAX_RESOURCE_ENDPOINTS` (64 by default) for each nonempty
+  resource label. With `OPNSENSE_ENFORCE_RESOURCE_LIMIT` enabled, drop
+  excess endpoints (`resource`) by canonical name, type, sorted targets and TTL.
 - Drop endpoints the provider cannot write, with a WARN and
   `externaldns_webhook_opnsense_endpoints_dropped_total{reason}`, so
-  external-dns never loops on them. The reason set is fixed: `type` (not
+  external-dns never loops on them. The other fixed reasons alongside
+  `size` and `resource` are `type` (not
   A/AAAA/TXT), `wildcard`, `set-identifier` (the provider has no set
   identifiers), `apex` (name equals a configured domain), `domain` (outside
   `OPNSENSE_DOMAINS`), `name` (any other split failure), `txt` (a source TXT
-  target failing the TXT rule below).
+  target failing the TXT rule below), `registry` (a source ownership marker).
 - TXT rule (applied here for source TXT endpoints and again in 6.2 step 3 for
   registry rows, which do not pass through this call): exactly one pair of
   surrounding double quotes, a single character-string (no `"a" "b"`
@@ -367,8 +380,11 @@ Algorithm:
   increment `externaldns_webhook_opnsense_txt_invalid_total`; nothing is
   truncated.
 - A source TXT target that contains `heritage=external-dns`, the marker of the
-  registry's own rows, is dropped as `txt` too. Registry rows are not subject to
-  this.
+  registry's own rows, is dropped as `registry` after syntax validation.
+  Registry writes skip source adjustment. Before changing any row, a plain
+  TXT create at an existing registry key returns a conflict. The normal
+  phase gate handles it and the removal phase retains the key's rows.
+  An explicit update or a registry refresh can still reuse the old row.
 
 ## 7. Client and transport
 
@@ -469,9 +485,9 @@ credentials.
   succeeds then TXT delete fails; reconfigure fails and the next plan is empty;
   TXT create, A create, update and A delete each acknowledged by the firewall
   but not saved; process restart with a pending reconfigure). Each scenario
-  must reach the desired state within three reconciles with no manual step,
-  and both the config table and the served table are asserted. One further
-  scenario never converges by design: a name whose registry value is over 255
+  checks the config and served tables within three reconciles. The failed
+  TXT delete case expects the retained claim described in section 12.
+  In a separate scenario, a name whose registry value is over 255
   bytes stays unwritten while another name is created, updated and deleted.
 - End-to-end (`-tags e2e`, CI on PRs): protocol level against the fake:
   negotiate, records, apply with a create and a delete, 406/413, readiness
@@ -539,10 +555,10 @@ credentials.
   into ownership labels and never returns them as endpoints, so no later plan
   deletes them. The reconcile suite pins this behaviour. A TXT row held back
   from phase 4 although its own data row went (the name's other record type
-  failed, or the endpoint had no label) stays the same way. The rows are
-  harmless to DNS; listing and deleting them is the operator's migration
-  tooling's job. A provider-side reaper (remembering failed TXT deletes across
-  reconciles) is a possible v1.x improvement, not in v1.
+  failed, or the endpoint had no label) stays the same way. Before reusing a
+  name, check its registry rows with the operator's migration tooling. Verify
+  the original claim is unchanged and all data it covers is absent before
+  removing it. The provider keeps no persistent history of delete requests.
 - **Unbound restart per apply**: each apply with changes stops and starts
   Unbound (cache preserved unless `cacheflush` is set).
   `--min-event-sync-interval` on the controller bounds the rate if HTTPRoute
