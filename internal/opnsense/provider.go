@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/LukeEvansTech/external-dns-opnsense-webhook/internal/metrics"
 	"sigs.k8s.io/external-dns/endpoint"
@@ -197,6 +198,9 @@ func (p *Provider) dropReason(e *endpoint.Endpoint, name string) string {
 		return metrics.DropReasonSetIdentifier
 	case isWildcard(name):
 		return metrics.DropReasonWildcard
+	case strings.ContainsFunc(strings.TrimSpace(e.DNSName), func(r rune) bool { return r > unicode.MaxASCII }):
+		// Some non-ASCII characters have an ASCII lowercase form.
+		return metrics.DropReasonName
 	}
 	host, domain, err := splitName(name, p.cfg.Domains)
 	switch {

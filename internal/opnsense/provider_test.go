@@ -127,6 +127,7 @@ func TestProvider_SourceNameShapes(t *testing.T) {
 		{"slash", "a/b.example.com", "", "name"},
 		{"quote", `a"b.example.com`, "", "name"},
 		{"non-ascii", "café.example.com", "", "name"},
+		{"non-ascii with ASCII lowercase", "\u212A.example.com", "", "name"},
 		{"label too long", "a" + longestLabel, "", "name"},
 		{"name too long", "a" + longestName, "", "name"},
 
