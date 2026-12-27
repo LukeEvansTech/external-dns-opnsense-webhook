@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"sigs.k8s.io/external-dns/endpoint"
 )
@@ -99,13 +100,19 @@ func checkName(name, host, domain string) error {
 	return nil
 }
 
+// hasPlainAddressLabels checks the original spelling for ASCII and the
+// normalised host for the allowed label characters.
+func hasPlainAddressLabels(raw, host string) bool {
+	return !strings.ContainsFunc(strings.TrimSpace(raw), func(r rune) bool { return r > unicode.MaxASCII }) &&
+		hasPlainLabels(host)
+}
+
 // hasPlainLabels reports whether every label of a normalised host part is
 // non-empty and holds only ASCII letters, digits, "-" and "_". Underscores are
 // for service labels such as _acme-challenge; a wildcard is not a plain label.
 //
-// It is for names a source asks for. The write path does not apply it, because
-// it also takes the names external-dns's registry builds, and their affix is an
-// external-dns setting that may hold other characters.
+// Check every source name and every address write. TXT writes may carry
+// a registry affix with other characters configured in external-dns.
 func hasPlainLabels(host string) bool {
 	for label := range strings.SplitSeq(host, ".") {
 		if label == "" || strings.ContainsFunc(label, notPlainRune) {

@@ -283,6 +283,10 @@ func (p *Provider) foldChanges(changes *plan.Changes) (map[rowKey]*desiredSet, [
 		host, domain, err := splitName(name, p.cfg.Domains)
 		if err == nil && !empty {
 			err = checkName(name, host, domain)
+			if err == nil && (e.RecordType == recordTypeA || e.RecordType == recordTypeAAAA) &&
+				!hasPlainAddressLabels(e.DNSName, host) {
+				err = fmt.Errorf("%w: expected plain host labels", ErrNameInvalid)
+			}
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s %s: %w", e.RecordType, name, err))
