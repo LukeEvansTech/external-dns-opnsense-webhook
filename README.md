@@ -218,6 +218,17 @@ dropped as `registry`. A create of plain TXT data at a key with a registry
 row reports a conflict and leaves the rows in place. Explicit updates and
 registry refreshes still work.
 
+The rows external-dns's TXT registry adds are checked on write, for the length
+and shape of the name and for the TXT rules. One that cannot be written fails
+with an error and holds back the creates and updates of the data name it covers;
+other names are written. If it does not carry the registry's `ownedRecord`
+label, all data creates and updates wait for the next cycle.
+
+A data delete that cannot complete retains the registry rows for that name.
+Both address families share this check. Before reusing a name, check for
+retained claims as described in [the design](docs/design.md), section 12.
+The provider retries deletes only when they appear in a later plan.
+
 ## Metrics
 
 Everything is registered under the `externaldns_webhook` namespace and carries

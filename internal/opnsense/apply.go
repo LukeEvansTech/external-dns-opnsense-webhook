@@ -29,9 +29,12 @@ type desiredSet struct {
 	domain  string
 	targets map[string]struct{}
 	ttl     int64
+	// dataNames are the data names this key stands for, as dataNamesOf reads
+	// them; empty on a TXT key that does not say which name it covers.
+	dataNames []string
 	// failed records that the add/set phase for this key did not write every
-	// desired target, either because a write failed or because the phase was
-	// gated out. The remove phase then leaves the key's surplus rows alone:
+	// desired target, either because a write failed or because the key was held
+	// back. The remove phase then leaves the key's surplus rows alone:
 	// dropping them would shrink a record set the plan meant to grow or
 	// replace, and could leave the name resolving to nothing.
 	failed     bool
@@ -71,13 +74,13 @@ func isData(rr string) bool { return rr != recordTypeTXT }
 // data rows it describes and removed after them. Each phase drains before the
 // next starts, so the ordering holds across a failure boundary too.
 //
-// Ordering alone is not enough, because a phase can fail. gatedOn names the
-// protective phase that must have completed without a failure before this
-// phase may run: creating data rows whose TXT row was not written would leave
-// records nothing claims ownership of, and removing a TXT row whose data rows
-// are still there would strand them the same way. A gated-out phase is skipped
-// for this cycle and converges on the next one, once the protective phase has
-// succeeded. The protective phases themselves always run.
+// Ordering alone is not enough, because a write can fail. gatedOn names the
+// protective phase whose failures hold keys back from this one: creating data
+// rows whose TXT row was not written would leave records nothing claims
+// ownership of, and removing a TXT row whose data rows are still there would
+// strand them the same way. Only the keys of the data names that failed are
+// held (see gate), so a row that can never be written does not stop the other
+// names. The protective phases themselves always run.
 var applyPhases = [...]struct {
 	selects func(rr string) bool
 	mode    convergeMode
@@ -85,9 +88,71 @@ var applyPhases = [...]struct {
 	skip    string
 }{
 	phaseTXTAdd:     {isTXT, modeAddSet, noGate, ""},
-	phaseDataAdd:    {isData, modeAddSet, phaseTXTAdd, "skipping data creates: TXT writes failed or were rejected this cycle"},
+	phaseDataAdd:    {isData, modeAddSet, phaseTXTAdd, "holding back data writes: their TXT writes failed or were rejected this cycle"},
 	phaseDataRemove: {isData, modeRemove, noGate, ""},
-	phaseTXTRemove:  {isTXT, modeRemove, phaseDataRemove, "skipping TXT removes: data deletes failed this cycle"},
+	phaseTXTRemove:  {isTXT, modeRemove, phaseDataRemove, "holding back TXT removes: their data deletes failed this cycle"},
+}
+
+// gate collects the failures of one phase and decides which keys of the phase
+// gated on it are held back.
+type gate struct {
+	failures int
+	// all is set by a failed key whose data name is unknown. Any name could be
+	// the one it covers, so every key is held.
+	all   bool
+	names map[string]struct{}
+}
+
+func newGate() *gate { return &gate{names: map[string]struct{}{}} }
+
+// block records the failure of a key standing for the given data names.
+func (g *gate) block(dataNames []string) {
+	g.failures++
+	if len(dataNames) == 0 {
+		g.all = true
+	}
+	for _, n := range dataNames {
+		g.names[n] = struct{}{}
+	}
+}
+
+// holds reports whether set must wait. A key whose own data name is unknown
+// waits on any failure, for the same reason a failed one holds every key.
+func (g *gate) holds(set *desiredSet) bool {
+	if g.failures == 0 {
+		return false
+	}
+	if g.all || len(set.dataNames) == 0 {
+		return true
+	}
+	return slices.ContainsFunc(set.dataNames, func(n string) bool {
+		_, blocked := g.names[n]
+		return blocked
+	})
+}
+
+// dataNamesOf returns the data names an endpoint stands for: its own name for
+// a data record, the name it covers for a registry TXT. The TXT row's name
+// cannot be turned back into that name here, because the affix is
+// external-dns's setting, but its registry labels every TXT endpoint it
+// generates with it. A TXT endpoint without the label yields nothing.
+func dataNamesOf(e *endpoint.Endpoint, name string) []string {
+	if isData(e.RecordType) {
+		return []string{name}
+	}
+	if owned := e.Labels[endpoint.OwnedRecordLabelKey]; owned != "" {
+		return []string{normaliseName(owned)}
+	}
+	return nil
+}
+
+// mergeDataNames joins the data names of two endpoints describing one key. If
+// either is unknown, so is the result.
+func mergeDataNames(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	return append(slices.Clone(a), b...)
 }
 
 // applyRun is the mutable state of one ApplyChanges. mu guards all of it, the
@@ -107,9 +172,9 @@ type applyRun struct {
 	mu    sync.Mutex
 	errs  []error
 	wrote bool
-	// phaseFailed counts converge failures within the phase now running; apply
-	// resets it before each phase and reads it once the phase has drained.
-	phaseFailed int
+	// phase is the gate the running phase's failures go to; apply sets it
+	// before each phase and consults the gate only once the phase has drained.
+	phase *gate
 	// writes lists every write the firewall acknowledged in the phase now
 	// running; verifyPhase takes and checks them once the phase has drained.
 	writes []writeRecord
@@ -125,20 +190,20 @@ type writeRecord struct {
 	want hostFields
 }
 
-// fail records a converge error and marks the key, so the remove phase knows
-// not to trust the add/set phase's outcome for it.
+// fail records a converge error against the phase's gate and marks the key, so
+// the remove phase knows not to trust the add/set phase's outcome for it.
 func (r *applyRun) fail(set *desiredSet, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.errs = append(r.errs, err)
-	r.phaseFailed++
+	r.phase.block(set.dataNames)
 	set.failed = true
 }
 
 // markFailed records that a key's desired targets were never attempted — the
-// phase that would have written them was gated out. A key with no targets is
-// a delete and is left alone: its removal is the whole point of the plan and
-// nothing protective was skipped on its behalf.
+// key was held back from the phase that would have written them. A key with no
+// targets is a delete and is left alone: its removal is the whole point of the
+// plan and nothing protective was skipped on its behalf.
 func (r *applyRun) markFailed(set *desiredSet) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -147,15 +212,19 @@ func (r *applyRun) markFailed(set *desiredSet) {
 	}
 }
 
-// lost records a write the re-read did not show and marks its key failed, so
-// the later phases treat the key exactly as they would after a rejected write.
+// lost records a write the re-read did not show against the phase's gate and
+// marks its key failed, so the later phases treat the key exactly as they would
+// after a rejected write.
 func (r *applyRun) lost(set *desiredSet, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.errs = append(r.errs, err)
-	if set != nil {
-		set.failed = true
+	if set == nil {
+		r.phase.block(nil)
+		return
 	}
+	r.phase.block(set.dataNames)
+	set.failed = true
 }
 
 func (r *applyRun) didFail(set *desiredSet) bool {
@@ -210,18 +279,11 @@ func (r *applyRun) err() error {
 	return errors.Join(r.errs...)
 }
 
-// startPhase clears the per-phase failure count; endPhase reports it once the
-// phase has drained.
-func (r *applyRun) startPhase() {
+// startPhase directs the failures recorded from here on to g.
+func (r *applyRun) startPhase(g *gate) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.phaseFailed = 0
-}
-
-func (r *applyRun) endPhase() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.phaseFailed
+	r.phase = g
 }
 
 // rows copies the snapshot's rows for k. The copy matters: removeRow compacts
@@ -264,36 +326,68 @@ func (r *applyRun) retarget(k rowKey, row *hostRow, f hostFields) error {
 	return nil
 }
 
+// addTargets collects the desired rows of a create or update. Deletes
+// leave the set empty, even when the original had many targets.
+func (set *desiredSet) addTargets(targets endpoint.Targets) error {
+	if len(targets) == 0 {
+		return errors.New("no targets")
+	}
+	for _, t := range targets {
+		switch set.key.rr {
+		case recordTypeA, recordTypeAAAA:
+			set.targets[t] = struct{}{}
+		case recordTypeTXT:
+			bare, err := validateTXT(t)
+			if err != nil {
+				metrics.Get().TXTInvalidTotal.WithLabelValues(metrics.ProviderName).Inc()
+				return err
+			}
+			set.targets[bare] = struct{}{}
+		default:
+			return ErrUnsupportedType
+		}
+	}
+	return nil
+}
+
 // foldChanges turns the plan into one desired set per key. Create and
 // UpdateNew define the set, Delete empties it; UpdateOld describes the state
 // being replaced and is read from the snapshot instead. Endpoints that fail
-// validation are reported and skipped; nothing else in the plan is affected.
+// validation are reported and skipped. An oversized write invalidates its
+// entire key, including an earlier delete.
 //
-// The third return is how many distinct TXT keys were dropped for a name or a
-// target that cannot be written. Those keys never reach a phase, so apply counts
-// them against the TXT add/set phase instead: a registry row rejected here is as
-// absent as one whose write failed, and invariant I1 holds either way.
+// The third return is the TXT add/set phase's gate, already holding the data
+// names of every TXT row whose name or target cannot be written. Those keys
+// never reach a phase, but a registry row rejected here is as absent as one
+// whose write failed, and invariant I1 holds either way.
 //
 // Two endpoints can name the same key. Identical content is harmless — the
 // second is simply redundant — but two that disagree describe a plan with no
 // single answer, so both are dropped with an error rather than letting
 // whichever the map iteration reached last silently win.
-func (p *Provider) foldChanges(changes *plan.Changes) (map[rowKey]*desiredSet, []error, int) {
+func (p *Provider) foldChanges(changes *plan.Changes) (map[rowKey]*desiredSet, []error, *gate) {
 	sets := map[rowKey]*desiredSet{}
 	conflicted := map[rowKey]bool{}
-	rejectedTXT := map[rowKey]bool{}
+	txtGate := newGate()
 	var errs []error
 
+	// Invalidating a key discards every earlier definition, including
+	// the names merged from otherwise identical registry writes.
+	discard := func(k rowKey) {
+		if prev := sets[k]; prev != nil && isTXT(k.rr) && len(prev.targets) > 0 {
+			txtGate.block(prev.dataNames)
+		}
+		delete(sets, k)
+		conflicted[k] = true
+	}
 	define := func(e *endpoint.Endpoint, op string) {
 		empty := op == changeDelete
 		name := normaliseName(e.DNSName)
+		k := rowKey{name: name, rr: e.RecordType}
+		names := dataNamesOf(e, name)
 		host, domain, err := splitName(name, p.cfg.Domains)
 		if !empty && len(e.Targets) > maxEndpointTargets {
-			// Invalidate the entire key, including a preceding Delete or
-			// another definition, before expanding any oversized set.
-			key := rowKey{name: name, rr: e.RecordType}
-			delete(sets, key)
-			conflicted[key] = true
+			discard(k)
 			err = fmt.Errorf("more than %d targets", maxEndpointTargets)
 		}
 		if err == nil && !empty {
@@ -303,51 +397,32 @@ func (p *Provider) foldChanges(changes *plan.Changes) (map[rowKey]*desiredSet, [
 				err = fmt.Errorf("%w: expected plain host labels", ErrNameInvalid)
 			}
 		}
+		set := &desiredSet{
+			key: k, host: host, domain: domain, targets: map[string]struct{}{},
+			ttl: clampTTL(e.RecordTTL), dataNames: names,
+		}
+		if err == nil && !empty && !conflicted[k] {
+			err = set.addTargets(e.Targets)
+		}
+		prev := sets[k]
+		if err == nil && prev != nil && !sameSet(prev, set) {
+			discard(k)
+			err = errors.New("the plan describes this record two ways")
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s %s: %w", e.RecordType, name, err))
-			if !empty && isTXT(e.RecordType) {
-				rejectedTXT[rowKey{name: name, rr: e.RecordType}] = true
+		}
+		if err != nil || conflicted[k] {
+			if !empty && isTXT(k.rr) {
+				txtGate.block(names)
 			}
 			return
 		}
-		if !empty && len(e.Targets) == 0 {
-			errs = append(errs, fmt.Errorf("%s %s: no targets", e.RecordType, name))
-			return
-		}
-		k := rowKey{name: name, rr: e.RecordType}
-		if conflicted[k] {
-			return
-		}
-		set := &desiredSet{key: k, host: host, domain: domain, targets: map[string]struct{}{}, ttl: clampTTL(e.RecordTTL)}
-		for _, t := range e.Targets {
-			if empty {
-				break
-			}
-			switch e.RecordType {
-			case recordTypeA, recordTypeAAAA:
-				set.targets[t] = struct{}{}
-			case recordTypeTXT:
-				bare, terr := validateTXT(t)
-				if terr != nil {
-					metrics.Get().TXTInvalidTotal.WithLabelValues(metrics.ProviderName).Inc()
-					errs = append(errs, fmt.Errorf("TXT %s: %w", name, terr))
-					rejectedTXT[k] = true
-					return
-				}
-				set.targets[bare] = struct{}{}
-			default:
-				errs = append(errs, fmt.Errorf("%s %s: %w", e.RecordType, name, ErrUnsupportedType))
-				return
-			}
-		}
-		if prev, dup := sets[k]; dup && !sameSet(prev, set) {
-			errs = append(errs, fmt.Errorf("%s %s: the plan describes this record two ways", e.RecordType, name))
-			delete(sets, k)
-			conflicted[k] = true
-			return
+		if prev != nil {
+			set.dataNames = mergeDataNames(prev.dataNames, names)
 		}
 		// Identical definitions can include an explicit update.
-		set.createOnly = op == changeCreate && (sets[k] == nil || sets[k].createOnly)
+		set.createOnly = op == changeCreate && (prev == nil || prev.createOnly)
 		sets[k] = set
 	}
 
@@ -360,7 +435,7 @@ func (p *Provider) foldChanges(changes *plan.Changes) (map[rowKey]*desiredSet, [
 	for _, e := range changes.UpdateNew {
 		define(e, changeUpdate)
 	}
-	return sets, errs, len(rejectedTXT)
+	return sets, errs, txtGate
 }
 
 // sameSet reports whether two definitions of one key ask for the same thing.
@@ -379,15 +454,14 @@ func sameSet(a, b *desiredSet) bool {
 // apply runs the four phases from the design: TXT add/set, data add/set, data
 // remove, TXT remove. Each phase drains before the next so a data row never
 // exists without its TXT row across a failure boundary. A TXT key the fold
-// rejected is counted as a failure of the TXT add/set phase before the phases
-// run, so the same gate that holds after a failed registry write also holds
-// after an invalid one.
+// rejected is already in the TXT add/set phase's gate before the phases run, so
+// a name is held back after an invalid registry row as after a failed write.
 func (p *Provider) apply(ctx context.Context, changes *plan.Changes) error {
 	snap, err := p.client.Snapshot(ctx)
 	if err != nil {
 		return err
 	}
-	sets, errs, rejectedTXT := p.foldChanges(changes)
+	sets, errs, txtGate := p.foldChanges(changes)
 	run := &applyRun{p: p, snap: snap, sets: sets, errs: errs}
 
 	keys := make([]rowKey, 0, len(sets))
@@ -405,30 +479,45 @@ func (p *Provider) apply(ctx context.Context, changes *plan.Changes) error {
 		defer cancel()
 	}
 
-	// Seeded, not assigned in the loop: a TXT key the fold dropped for its name
-	// or its target is not in sets at all, so the TXT phase can only ever report
-	// zero failures for it, and the data rows it was to claim would be created
-	// with nothing recording who owns them.
-	failures := make([]int, len(applyPhases))
-	failures[phaseTXTAdd] = rejectedTXT
+	gates := [len(applyPhases)]*gate{}
+	for i := range gates {
+		gates[i] = newGate()
+	}
+	// The fold's gate, not an empty one: a TXT key dropped for its name or its
+	// target is not in sets at all, so the TXT phase cannot report a failure
+	// for it, and the data rows it was to claim would be created with nothing
+	// recording who owns them.
+	gates[phaseTXTAdd] = txtGate
+	// Rejected and conflicting data deletes never reach the removal
+	// phase. Retain their claims just as for a failed delete there.
+	for _, e := range changes.Delete {
+		k := rowKey{name: normaliseName(e.DNSName), rr: e.RecordType}
+		if isData(k.rr) && sets[k] == nil {
+			gates[phaseDataRemove].block([]string{k.name})
+		}
+	}
 	for i, ph := range applyPhases {
 		selected := make([]*desiredSet, 0, len(keys))
+		held := 0
 		for _, k := range keys {
-			if ph.selects(k.rr) {
-				selected = append(selected, sets[k])
+			if !ph.selects(k.rr) {
+				continue
 			}
-		}
-		if ph.gatedOn != noGate && failures[ph.gatedOn] > 0 {
-			slog.Warn(ph.skip, "failures", failures[ph.gatedOn], "keys", len(selected))
-			// The targets this phase would have written were never attempted,
-			// so the matching remove phase must not treat the rows they were
-			// meant to replace as surplus.
-			for _, set := range selected {
+			set := sets[k]
+			if ph.gatedOn != noGate && gates[ph.gatedOn].holds(set) {
+				// The targets this phase would have written are not attempted,
+				// so the matching remove phase must not treat the rows they
+				// were meant to replace as surplus.
 				run.markFailed(set)
+				held++
+				continue
 			}
-			continue
+			selected = append(selected, set)
 		}
-		run.startPhase()
+		if held > 0 {
+			slog.Warn(ph.skip, "failures", gates[ph.gatedOn].failures, "held", held, "keys", held+len(selected))
+		}
+		run.startPhase(gates[i])
 		phaseCtx := ctx
 		if ph.mode == modeAddSet {
 			phaseCtx = addCtx
@@ -436,8 +525,7 @@ func (p *Provider) apply(ctx context.Context, changes *plan.Changes) error {
 		p.runRounds(phaseCtx, run, selected, resources, ph.mode)
 		// A write the firewall acknowledged but did not keep counts against
 		// this phase like a rejected one, so the same gate protects the next.
-		failures[i] += p.verifyPhase(phaseCtx, run)
-		failures[i] += run.endPhase()
+		p.verifyPhase(phaseCtx, run)
 	}
 
 	// A write attempt, committed or not, means saved and served may differ; so
@@ -456,7 +544,7 @@ func (p *Provider) apply(ctx context.Context, changes *plan.Changes) error {
 // reads as written, a deleted row is gone. OPNsense has answered "saved" for
 // rows that never reached the config, so an acknowledgement alone is not
 // proof the write landed. Each lost write is logged, counted, and recorded
-// against its key as a failure, which is what lets the phase gate and the
+// against its key as a failure, which is what lets the phase's gate and the
 // remove phases treat it like a rejected write; the rows that did land are
 // still reconfigured. A read cut short by the phase deadline leaves the
 // affected keys incomplete. Other read errors remain best effort.
@@ -464,12 +552,10 @@ func (p *Provider) apply(ctx context.Context, changes *plan.Changes) error {
 // A present row is compared on exactly the fields addSet compares when it
 // decides a row needs no write, so a row this accepts is one the next apply
 // would leave alone.
-//
-// It returns how many writes were lost.
-func (p *Provider) verifyPhase(ctx context.Context, run *applyRun) int {
+func (p *Provider) verifyPhase(ctx context.Context, run *applyRun) {
 	writes := run.takeWrites()
 	if len(writes) == 0 {
-		return 0
+		return
 	}
 	snap, err := p.client.Snapshot(ctx)
 	if err != nil {
@@ -480,13 +566,12 @@ func (p *Provider) verifyPhase(ctx context.Context, run *applyRun) int {
 		}
 		slog.Error("post-phase verification read failed; lost writes cannot be detected this cycle", "writes", len(writes), "error", err)
 		metrics.Get().VerifyReadsFailedTotal.WithLabelValues(metrics.ProviderName).Inc()
-		return 0
+		return
 	}
 	byUUID := make(map[string]*hostRow, len(snap.rows))
 	for _, r := range snap.rows {
 		byUUID[r.UUID] = r
 	}
-	lost := 0
 	for _, w := range writes {
 		row, present := byUUID[w.uuid]
 		var problem string
@@ -503,12 +588,10 @@ func (p *Provider) verifyPhase(ctx context.Context, run *applyRun) int {
 		if problem == "" {
 			continue
 		}
-		lost++
 		metrics.Get().LostWritesTotal.WithLabelValues(metrics.ProviderName, w.op).Inc()
 		slog.Error("write acknowledged by OPNsense but not saved", "operation", w.op, "name", w.key.name, "type", w.key.rr, "uuid", w.uuid, "problem", problem)
 		run.lost(run.sets[w.key], fmt.Errorf("%s %s %s (%s): %w: %s", w.op, w.key.rr, w.key.name, w.uuid, ErrLostWrite, problem))
 	}
-	return lost
 }
 
 // differsFrom reports the first way the row does not read as the write want
