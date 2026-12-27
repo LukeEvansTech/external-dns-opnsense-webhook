@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 
+	"github.com/LukeEvansTech/external-dns-opnsense-webhook/internal/config"
 	"github.com/LukeEvansTech/external-dns-opnsense-webhook/internal/metrics"
 
 	"sigs.k8s.io/external-dns/endpoint"
@@ -23,13 +25,8 @@ const (
 	endpointTypeAccept      = "accept"
 	endpointTypeContentType = "content-type"
 
-	// maxEndpointBytes and maxEndpointTargets bound one element of an
-	// /adjustendpoints request. Both are far above real use, because dropping
-	// an endpoint that is already published makes external-dns plan its delete.
-	// 64 KiB is the most a DNS message can carry, and every target is a
-	// host-override row of its own.
-	maxEndpointBytes   = 64 << 10
-	maxEndpointTargets = 256
+	// Count only the encoded endpoint, excluding array separators.
+	maxEndpointBytes = 64 << 10
 )
 
 var (
@@ -191,7 +188,12 @@ func validateMediaHeader(
 // simply return.
 func decodeBody[T any](w http.ResponseWriter, r *http.Request, route string) (T, bool) {
 	var v T
-	if err := json.NewDecoder(r.Body).Decode(&v); err != nil {
+	dec := json.NewDecoder(r.Body)
+	err := dec.Decode(&v)
+	if err == nil {
+		err = requireEOF(dec)
+	}
+	if err != nil {
 		writeDecodeError(w, r, route, err)
 
 		return v, false
@@ -211,30 +213,37 @@ func decodeEndpoints(r *http.Request) ([]*endpoint.Endpoint, error) {
 	}
 	if tok == nil {
 		// external-dns encodes an empty desired set as null.
-		return nil, nil
+		return nil, requireEOF(dec)
 	}
 	if tok != json.Delim('[') {
 		return nil, errNotEndpointArray
 	}
 
 	out := []*endpoint.Endpoint{}
+	var raw json.RawMessage
 	for dec.More() {
-		start := dec.InputOffset()
-		e := &endpoint.Endpoint{}
-		if err := dec.Decode(e); err != nil {
+		// Count just the value, excluding the array separator and whitespace.
+		if err := dec.Decode(&raw); err != nil {
 			return nil, err
 		}
-		size := dec.InputOffset() - start
-		if size > maxEndpointBytes || len(e.Targets) > maxEndpointTargets {
-			metrics.Get().EndpointsDroppedTotal.WithLabelValues(metrics.ProviderName, metrics.DropReasonSize).Inc()
-			requestLog(r).Warn("dropping endpoint over the per-endpoint limits",
-				"name", fmt.Sprintf("%.253s", e.DNSName),
-				"type", e.RecordType,
-				"reason", metrics.DropReasonSize,
-				"bytes", size,
-				"targets", len(e.Targets),
-			)
-
+		if len(raw) > maxEndpointBytes {
+			// Keep the log useful without expanding a large targets array.
+			var info struct {
+				DNSName    string `json:"dnsName"`
+				RecordType string `json:"recordType"`
+			}
+			if err := json.Unmarshal(raw, &info); err != nil {
+				return nil, err
+			}
+			logSizeDrop(r, info.DNSName, info.RecordType, "bytes", len(raw))
+			continue
+		}
+		e := &endpoint.Endpoint{}
+		if err := json.Unmarshal(raw, e); err != nil {
+			return nil, err
+		}
+		if len(e.Targets) > config.MaxEndpointTargets {
+			logSizeDrop(r, e.DNSName, e.RecordType, "targets", len(e.Targets))
 			continue
 		}
 		out = append(out, e)
@@ -244,7 +253,27 @@ func decodeEndpoints(r *http.Request) ([]*endpoint.Endpoint, error) {
 		return nil, err
 	}
 
-	return out, nil
+	return out, requireEOF(dec)
+}
+
+func logSizeDrop(r *http.Request, name, rr, unit string, count int) {
+	metrics.Get().EndpointsDroppedTotal.WithLabelValues(metrics.ProviderName, metrics.DropReasonSize).Inc()
+	requestLog(r).Warn("dropping endpoint over the per-endpoint limits",
+		"name", fmt.Sprintf("%.253s", name), "type", fmt.Sprintf("%.16s", rr),
+		"reason", metrics.DropReasonSize, unit, count)
+}
+
+// requireEOF reads trailing whitespace through the body limiter before any
+// provider call. The protocol accepts exactly one JSON value.
+func requireEOF(dec *json.Decoder) error {
+	_, err := dec.Token()
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.New("unexpected data after JSON value")
 }
 
 // writeDecodeError answers a request whose body could not be decoded: 503 when

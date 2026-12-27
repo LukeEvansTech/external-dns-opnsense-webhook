@@ -78,6 +78,10 @@ serviceMonitor:
   enabled: true
 ```
 
+If you enable the `crd` source and include TXT in the managed record types,
+grant write access to `DNSEndpoint` objects only to trusted writers. Using the
+TXT registry alone does not enable management of source TXT records.
+
 The chart maps `http-webhook` to container port 8080, which is this image's
 health and metrics listener; the webhook API on 8888 binds to loopback and is
 reached by external-dns inside the pod.
@@ -133,6 +137,13 @@ Timeout budget, inner to outer — each layer must be shorter than the next:
 | external-dns `--webhook-provider-read-timeout`       | 30 s  |
 | Pod `terminationGracePeriodSeconds`                  | 180 s |
 
+Within a phase, the provider interleaves resources and handles one mutation
+per record set per round. Writes remain serial. When the plan needs removals,
+the first two phases and their verification share the first three quarters
+of the apply window (90 s by default). Removals can start sooner and use the
+original deadline. An incomplete replacement keeps its remaining rows until
+the next reconcile.
+
 The trailing reconfigure runs under its own context, so one apply can take up
 to `OPNSENSE_APPLY_TIMEOUT` plus `OPNSENSE_RECONFIGURE_TIMEOUT` — 165 s by
 default. `main` compares that sum against `SERVER_WRITE_TIMEOUT` at startup and
@@ -150,18 +161,25 @@ Reachability gates `/readyz`, never the process.
 
 ## Request size
 
-Two limits apply to a request from external-dns:
+Both POST routes accept one JSON value. The whole body, including the final
+newline, must fit in `SERVER_MAX_BODY_BYTES` (16 MiB by default). A larger
+body gets a 503. external-dns v0.24.0 logs the error and tries again on its
+next pass. No changes are applied until the body fits. Allow several times
+the body size for memory when sizing the container.
 
-- One endpoint may have at most 256 targets and take at most 64 KiB of JSON. An
-  endpoint over either limit is dropped from `POST /adjustendpoints` with a
-  warning that names it and the reason `size`; the others are kept. The limits
-  are fixed and far above normal use: each target is a host-override row of its
-  own, and a DNS message holds at most 64 KiB.
-- The whole body may take at most `SERVER_MAX_BODY_BYTES`. A larger one is
-  answered with 503 and logged as an error. external-dns (v0.24.0) logs that and
-  tries again on its next pass; until the body fits, nothing is changed. Memory
-  use grows with this value, to several times the body, so raise the container's
-  memory limit with it.
+Within that budget, `POST /adjustendpoints` checks each endpoint separately.
+It drops endpoints above 64 KiB of JSON or 256 targets with reason `size`.
+The byte count excludes commas between endpoints and surrounding whitespace.
+Direct creates and replacements in `POST /records` have the same target
+limit. Deletes can still clear larger sets.
+
+After validation, the provider counts endpoints per nonempty resource label.
+It logs groups above `OPNSENSE_MAX_RESOURCE_ENDPOINTS` (64 by default).
+Set `OPNSENSE_ENFORCE_RESOURCE_LIMIT=true` to keep the first endpoints by
+canonical name, record type, sorted targets and TTL. Unlabelled endpoints
+do not share a limit. This setting applies after the request is read, so
+the original request must still fit. Check endpoint sizes and target counts
+before rollout and resource counts before enabling enforcement.
 
 With `policy: sync`, an endpoint that is dropped after it was published looks
 removed to external-dns, so its records are deleted. They come back once the
@@ -207,7 +225,16 @@ label on `externaldns_webhook_opnsense_endpoints_dropped_total`: `type` (not A,
 AAAA or TXT), `set-identifier`, `wildcard`, `apex` (the name equals a
 configured domain), `domain` (outside `OPNSENSE_DOMAINS`), `name` (any other
 split failure), `txt` (a TXT target failing the length or character rules),
-`size` (over a per-endpoint limit, see [Request size](#request-size)).
+`registry` (a source ownership marker), `size` (bytes or targets) and
+`resource` (an enforced resource limit). See [Request size](#request-size).
+
+In the host part of a name (what is left of the configured domain) every label
+must be 1 to 63 bytes of letters, digits, `-` and `_`, and the whole name at
+most 253 bytes; any other name is dropped as `name`. A TXT target that contains
+`heritage=external-dns`, the marker of external-dns's own registry rows, is
+dropped as `registry`. A create of plain TXT data at a key with a registry
+row reports a conflict and leaves the rows in place. Explicit updates and
+registry refreshes still work.
 
 ## Metrics
 

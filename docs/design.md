@@ -138,8 +138,8 @@ still carries close to a tenfold margin. OPNsense stores an uncompressed IPv6 li
 so A/AAAA targets are compared as written.
 
 Startup order: parse config, bind both listeners, then probe the firewall.
-external-dns negotiates `GET /` with five retries and exponential backoff
-(`provider/webhook/webhook.go`, v0.22.0) and exits fatally if none succeeds, so
+external-dns negotiates `GET /` with up to five attempts and exponential backoff
+(`provider/webhook/webhook.go`, v0.24.0) and exits fatally if none succeeds, so
 the listener must be up within a few seconds of container start regardless of
 the firewall. Firewall reachability gates `/readyz`, not the process.
 
@@ -153,14 +153,18 @@ Unchanged from the UniFi adapter: `GET /` negotiates
 `application/external.dns.webhook+json;version=1` and returns the domain
 filter; `GET /records`; `POST /records` with `plan.Changes`, 204 on success;
 `POST /adjustendpoints`; strict media-type validation (406/415/400). Built
-against `sigs.k8s.io/external-dns v0.22.x` types only.
+against `sigs.k8s.io/external-dns v0.24.0` types only.
 
-A body over `SERVER_MAX_BODY_BYTES` is answered with 503. external-dns treats
+Both POST routes require one JSON value. The handler reads through trailing
+whitespace before calling the provider. A second value returns 400. A body
+over `SERVER_MAX_BODY_BYTES` returns 503. external-dns treats
 500 to 510 as a soft error that it logs and retries on its next pass, and exits
 on any other failure (`provider/webhook/webhook.go` and
 `controller/controller.go`, v0.24.0). The `/adjustendpoints` array is decoded
 one element at a time, and an endpoint over 256 targets or 64 KiB of JSON is
-dropped on its own with the reason `size`, before the drops in section 6.4.
+dropped on its own with the reason `size`. Only the encoded element counts
+towards the byte limit. The provider applies section 6.4 to the remaining
+endpoints. Resource limits do not change the incoming body limit.
 
 ## 6. Provider semantics
 
@@ -233,12 +237,18 @@ Algorithm:
 - **3. Desired row sets.** Fold the plan into one desired target set per (name,
   type): `Create` and `UpdateNew` set it to the endpoint's targets, `Delete`
   sets it to empty. `UpdateOld` is not consulted: the snapshot, not the plan,
-  is the source of truth for what exists. TXT targets are validated here
-  (section 6.4's TXT rule) and an invalid one fails that endpoint before any
-  write.
+  is the source of truth for what exists. Names (section 6.3) and TXT targets
+  (section 6.4's TXT rule) are validated here and an invalid one fails that
+  endpoint before any write. A TXT row rejected here counts as a failed write of
+  phase 1 below.
 - **4. Phases**, each drained before the next, names inside a phase spread over
-  an `errgroup` with `SetLimit(APPLY_WORKERS)`, every step inside a name
-  sequential. That concurrency is orchestration only: the client holds one
+  an `errgroup` with `SetLimit(APPLY_WORKERS)`. Each key plans its row
+  changes once per phase. A round takes at most one mutation from each key,
+  interleaving resources and using the associated data name for registry
+  rows without a resource label. The next round waits for all workers.
+  If surplus will remain after row reuse, additions and their verification
+  end a quarter of the apply timeout before the original deadline. Removals
+  retain that deadline. The client holds one
   mutex across every `addHostOverride`, `setHostOverride` and
   `delHostOverride`, so the firewall never sees two mutating calls at once
   whatever `APPLY_WORKERS` is. OPNsense's config save is load-modify-write with
@@ -277,8 +287,9 @@ Algorithm:
   after it: a lost registry TXT blocks the data creates, a lost data delete
   keeps the registry row. `ApplyChanges` returns an error naming the write,
   and the next reconcile converges by I3. The rows that did land are still
-  reconfigured. The read is a safety net, not a gate: if it fails, that is
-  logged and the apply carries on.
+  reconfigured. A verification read interrupted by the phase deadline marks
+  its keys incomplete so removal keeps their remaining rows. Other read
+  failures are logged and the apply carries on.
 
 - **5. Deletes never cascade silently.** `delHostOverride` deletes the row's
   aliases with it, so a row with any enabled `_children` is never deleted by
@@ -330,6 +341,12 @@ Algorithm:
 - A name equal to a configured domain (apex) is rejected with a clear error,
   because the Unbound model requires a hostname.
 - Wildcards: read as-is (hostname `*`); rejected on write in v1 (section 2).
+- A name that is written has no empty label in its host part, no host label over
+  63 bytes and at most 253 bytes in all, and hostname and domain join back to
+  the same name. This holds for source names (6.4, reason `name`) and for
+  registry rows (6.2 step 3); a delete is not checked. The host part of a source
+  name may also hold only letters, digits, `-`, `_` and dots; a registry name is
+  exempt, because its affix is external-dns's setting.
 - Lookups on write always compare joined FQDNs, never the hostname/domain pair,
   so hand-made rows split differently are still found.
 - TTL: the model accepts 0..2147483647. Negative or zero from external-dns
@@ -339,14 +356,20 @@ Algorithm:
 ### 6.4 AdjustEndpoints()
 
 - Lower-case names, trim trailing dots, clamp TTL as in 6.3.
+- Limit each endpoint to 256 targets (`size`), including direct creates and
+  replacements at fold time. Deletes remain possible. After validation,
+  report groups over `OPNSENSE_MAX_RESOURCE_ENDPOINTS` (64 by default) for
+  each nonempty resource label. By default this only logs counts. With
+  `OPNSENSE_ENFORCE_RESOURCE_LIMIT` enabled, drop excess endpoints
+  (`resource`) by canonical name, type, sorted targets and TTL.
 - Drop endpoints the provider cannot write, with a WARN and
   `externaldns_webhook_opnsense_endpoints_dropped_total{reason}`, so
-  external-dns never loops on them. The reason set is fixed: `type` (not
+  external-dns never loops on them. The other fixed reasons alongside
+  `size` and `resource` are `type` (not
   A/AAAA/TXT), `wildcard`, `set-identifier` (the provider has no set
   identifiers), `apex` (name equals a configured domain), `domain` (outside
   `OPNSENSE_DOMAINS`), `name` (any other split failure), `txt` (a source TXT
-  target failing the TXT rule below), `size` (over a per-endpoint limit,
-  section 5).
+  target failing the TXT rule below), `registry` (a source ownership marker).
 - TXT rule (applied here for source TXT endpoints and again in 6.2 step 3 for
   registry rows, which do not pass through this call): exactly one pair of
   surrounding double quotes, a single character-string (no `"a" "b"`
@@ -356,6 +379,12 @@ Algorithm:
   fail the endpoint with an error naming the length and the record, and
   increment `externaldns_webhook_opnsense_txt_invalid_total`; nothing is
   truncated.
+- A source TXT target that contains `heritage=external-dns`, the marker of the
+  registry's own rows, is dropped as `registry` after syntax validation.
+  Registry writes skip source adjustment. Before changing any row, a plain
+  TXT create at an existing registry key returns a conflict. The normal
+  phase gate handles it and the removal phase retains the key's rows.
+  An explicit update or a registry refresh can still reuse the old row.
 
 ## 7. Client and transport
 
@@ -445,7 +474,7 @@ credentials.
   write without saving it), and a record of the most write requests ever in
   flight at once.
 - Reconcile suite (`test/reconcile`, runs in CI): imports external-dns
-  v0.22.0's `plan`, `registry/txt` and `provider/webhook` client packages and
+  v0.24.0's `plan`, `registry/txt` and `provider/webhook` client packages and
   drives them against the real binary and the fake, so the planner, the TXT
   registry and the webhook protocol are all the pinned real code. Scenarios:
   create; a second reconcile is a no-op; target change; TTL change;
@@ -459,7 +488,7 @@ credentials.
   must reach the desired state within three reconciles with no manual step,
   and both the config table and the served table are asserted.
 - End-to-end (`-tags e2e`, CI on PRs): protocol level against the fake:
-  negotiate, records, apply with a create and a delete, 406/413, readiness
+  negotiate, records, apply with a create and a delete, 406/503, readiness
   reflecting upstream failure.
 - Integration (`-tags integration`, manual): against a real firewall with
   `extdns-itest-<label>-<rand>` names under a configured domain, sweep

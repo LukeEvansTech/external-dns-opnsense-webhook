@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"sigs.k8s.io/external-dns/endpoint"
 )
@@ -72,6 +73,57 @@ func splitName(name string, domains []string) (string, string, error) {
 		return "", "", fmt.Errorf("%w: %q", ErrWildcard, name)
 	}
 	return host, best, nil
+}
+
+// checkName reports why a normalised name, split into host and domain, cannot be
+// written: a label is empty or too long, the name is too long, or host and
+// domain do not join back to it, so its row would be read as another name.
+//
+// It holds for every name that is written, the registry's included, so it says
+// nothing about characters (see hasPlainLabels). A delete writes no name and
+// is not checked: it has to reach whatever row the table holds.
+func checkName(name, host, domain string) error {
+	if len(name) > maxNameBytes {
+		return fmt.Errorf("%w: %q is %d bytes, over the limit of %d", ErrNameInvalid, name, len(name), maxNameBytes)
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if label == "" {
+			return fmt.Errorf("%w: %q has an empty label", ErrNameInvalid, name)
+		}
+		if len(label) > maxLabelBytes {
+			return fmt.Errorf("%w: %q has a label of %d bytes, over the limit of %d", ErrNameInvalid, name, len(label), maxLabelBytes)
+		}
+	}
+	if joined := joinName(host, domain); joined != name {
+		return fmt.Errorf("%w: %q would read back as %q", ErrNameInvalid, name, joined)
+	}
+	return nil
+}
+
+// hasPlainAddressLabels checks the original spelling for ASCII and the
+// normalised host for the allowed label characters.
+func hasPlainAddressLabels(raw, host string) bool {
+	return !strings.ContainsFunc(strings.TrimSpace(raw), func(r rune) bool { return r > unicode.MaxASCII }) &&
+		hasPlainLabels(host)
+}
+
+// hasPlainLabels reports whether every label of a normalised host part is
+// non-empty and holds only ASCII letters, digits, "-" and "_". Underscores are
+// for service labels such as _acme-challenge; a wildcard is not a plain label.
+//
+// Check every source name and every address write. TXT writes may carry
+// a registry affix with other characters configured in external-dns.
+func hasPlainLabels(host string) bool {
+	for label := range strings.SplitSeq(host, ".") {
+		if label == "" || strings.ContainsFunc(label, notPlainRune) {
+			return false
+		}
+	}
+	return true
+}
+
+func notPlainRune(r rune) bool {
+	return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' && r != '_'
 }
 
 // isWildcard reports whether a name carries a wildcard label.

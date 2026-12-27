@@ -2,6 +2,7 @@ package opnsense
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"sigs.k8s.io/external-dns/endpoint"
@@ -40,6 +41,12 @@ func TestNames_Split(t *testing.T) {
 		{"internal.example.com", "", "", ErrApexName},
 		{"", "", "", ErrNameOutsideDomains},
 		{"*.EXAMPLE.COM.", "", "", ErrWildcard},
+		{"_acme-challenge.app.example.com", "_acme-challenge.app", "example.com", nil},
+		// Registry names: the affix is external-dns's setting, so any of them
+		// has to split, whatever characters it holds.
+		{"k8s.main.a-app.example.com", "k8s.main.a-app", "example.com", nil},
+		{"app-a-txt.internal.example.com", "app-a-txt", "internal.example.com", nil},
+		{"k8s:a-app.example.com", "k8s:a-app", "example.com", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -52,6 +59,85 @@ func TestNames_Split(t *testing.T) {
 			}
 			if err != nil || host != tc.wantHost || domain != tc.wantDomain {
 				t.Errorf("split = (%q, %q, %v)", host, domain, err)
+			}
+		})
+	}
+}
+
+// longHost builds a host part of n bytes whose labels are all within the label
+// limit, for names near the limit on the whole name.
+func longHost(n int) string {
+	return strings.Repeat(strings.Repeat("a", 49)+".", n/50) + strings.Repeat("b", n%50)
+}
+
+func TestNames_Check(t *testing.T) {
+	const domain = "example.com"
+	fullHost := maxNameBytes - len("."+domain)
+	cases := []struct {
+		name string
+		host string
+		ok   bool
+	}{
+		{"one label", "app", true},
+		{"several labels", "k8s.main.a-app", true},
+		{"registry affix with other characters", "k8s:a-app", true},
+		{"longest label", strings.Repeat("a", maxLabelBytes), true},
+		{"longest name", longHost(fullHost), true},
+		{"label one over", strings.Repeat("a", maxLabelBytes+1), false},
+		{"inner label one over", "a." + strings.Repeat("a", maxLabelBytes+1) + ".b", false},
+		{"name one over", longHost(fullHost + 1), false},
+		{"empty last label", "router.", false},
+		{"empty first label", ".router", false},
+		{"empty inner label", "a..b", false},
+		{"only empty labels", ".", false},
+		{"trailing space", "router ", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkName(tc.host+"."+domain, tc.host, domain)
+			if tc.ok && err != nil {
+				t.Errorf("err = %v, want none", err)
+			}
+			if !tc.ok && !errors.Is(err, ErrNameInvalid) {
+				t.Errorf("err = %v, want %v", err, ErrNameInvalid)
+			}
+		})
+	}
+}
+
+func TestNames_PlainLabels(t *testing.T) {
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"app", true},
+		{"a", true},
+		{"a.b.c", true},
+		{"192-0-2-1", true},
+		{"-app-", true},
+		{"_acme-challenge.app", true},
+		{"xn--fiq228c", true},
+		{"k8s.main.a-app", true},
+		{"", false},
+		{".", false},
+		{"router.", false},
+		{".router", false},
+		{"a..b", false},
+		{"a b", false},
+		{"router ", false},
+		{"a/b", false},
+		{"a:b", false},
+		{`a"b`, false},
+		{"a\nb", false},
+		{"café", false},
+		{"a\xffb", false},
+		{"*", false},
+		{"App", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.host, func(t *testing.T) {
+			if got := hasPlainLabels(tc.host); got != tc.want {
+				t.Errorf("hasPlainLabels(%q) = %v, want %v", tc.host, got, tc.want)
 			}
 		})
 	}

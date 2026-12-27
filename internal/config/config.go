@@ -10,6 +10,10 @@ import (
 
 const maxPort = 65535
 
+// MaxEndpointTargets applies to source endpoints and direct writes.
+// Each target requires a separate host override.
+const MaxEndpointTargets = 256
+
 // Config holds configuration loaded from the process environment.
 //
 // Domain filters (DOMAIN_FILTER, REGEXP_DOMAIN_FILTER, etc.) are deliberately

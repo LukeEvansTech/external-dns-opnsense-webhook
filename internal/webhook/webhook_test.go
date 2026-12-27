@@ -29,6 +29,7 @@ type fakeProvider struct {
 	domainFilter    endpoint.DomainFilterInterface
 
 	gotChanges *plan.Changes
+	adjusted   bool
 }
 
 func (f *fakeProvider) Records(_ context.Context) ([]*endpoint.Endpoint, error) {
@@ -42,6 +43,7 @@ func (f *fakeProvider) ApplyChanges(_ context.Context, changes *plan.Changes) er
 }
 
 func (f *fakeProvider) AdjustEndpoints(eps []*endpoint.Endpoint) ([]*endpoint.Endpoint, error) {
+	f.adjusted = true
 	if f.adjustEndpoints != nil {
 		return f.adjustEndpoints, f.adjustErr
 	}
@@ -275,8 +277,8 @@ func TestAdjustEndpoints_EndpointLimits(t *testing.T) {
 		e    *endpoint.Endpoint
 		kept bool
 	}{
-		{"at the target limit", endpoint.NewEndpoint("big.example.com", "A", targets(maxEndpointTargets)...), true},
-		{"over the target limit", endpoint.NewEndpoint("big.example.com", "A", targets(maxEndpointTargets+1)...), false},
+		{"at the target limit", endpoint.NewEndpoint("big.example.com", "A", targets(256)...), true},
+		{"over the target limit", endpoint.NewEndpoint("big.example.com", "A", targets(257)...), false},
 		{"over the size limit", endpoint.NewEndpoint("big.example.com", "TXT", strings.Repeat("x", maxEndpointBytes)), false},
 	}
 
@@ -320,6 +322,20 @@ func TestAdjustEndpoints_EndpointLimits(t *testing.T) {
 				t.Errorf("dropped counter moved by %v, want %v", got, wantDropped)
 			}
 		})
+	}
+}
+
+func TestEndpointByteLimitExcludesSeparators(t *testing.T) {
+	const prefix = "{\"dnsName\":\"app.example.com\",\"labels\":{\"note\":\""
+	const suffix = "\"}}"
+	value := prefix + strings.Repeat("x", maxEndpointBytes-len(prefix)-len(suffix)) + suffix
+	for _, sep := range []string{",", ", \n\t"} {
+		body := "[" + value + sep + value + "]"
+		req := newRequest(http.MethodPost, "/adjustendpoints", []byte(body), nil)
+		out, err := decodeEndpoints(req)
+		if err != nil || len(out) != 2 {
+			t.Fatalf("separator %q: got %d endpoints, err %v, want both", sep, len(out), err)
+		}
 	}
 }
 
@@ -393,6 +409,50 @@ func TestBodyOverLimit(t *testing.T) {
 				t.Errorf("status = %d, want 503; body=%s", rec.Code, rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestPOSTBodyEnd(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		body any
+		ok   int
+	}{
+		{"/records", &plan.Changes{}, http.StatusNoContent},
+		{"/adjustendpoints", []*endpoint.Endpoint{}, http.StatusOK},
+		{"/adjustendpoints", nil, http.StatusOK},
+	} {
+		var buf bytes.Buffer
+		if err := json.NewEncoder(&buf).Encode(tc.body); err != nil {
+			t.Fatal(err)
+		}
+		for _, end := range []struct {
+			extra string
+			limit int
+			want  int
+		}{
+			{"", buf.Len() - 1, http.StatusServiceUnavailable},
+			{"", buf.Len(), tc.ok},
+			{"{}", buf.Len() + 2, http.StatusBadRequest},
+		} {
+			fp := &fakeProvider{}
+			wh := New(fp)
+			rec := httptest.NewRecorder()
+			req := newRequest(http.MethodPost, tc.path, []byte(buf.String()+end.extra), map[string]string{
+				"Content-Type": string(mediaTypeVersion1),
+				"Accept":       string(mediaTypeVersion1),
+			})
+			req.Body = http.MaxBytesReader(rec, req.Body, int64(end.limit))
+			if tc.path == "/records" {
+				wh.ApplyChanges(rec, req)
+			} else {
+				wh.AdjustEndpoints(rec, req)
+			}
+			called := fp.gotChanges != nil || fp.adjusted
+			if rec.Code != end.want || called != (end.want == tc.ok) {
+				t.Errorf("%s %q: limit %d, got %d, called %t, want %d", tc.path, buf.String(), end.limit, rec.Code, called, end.want)
+			}
+		}
 	}
 }
 
