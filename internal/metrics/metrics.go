@@ -21,12 +21,14 @@ const (
 	// Reasons AdjustEndpoints drops an endpoint. The set is closed because it
 	// is a metric label; Provider.dropReason returns nothing outside it.
 	DropReasonType          = "type"
+	DropReasonResource      = "resource"
 	DropReasonSetIdentifier = "set-identifier"
 	DropReasonWildcard      = "wildcard"
 	DropReasonApex          = "apex"
 	DropReasonDomain        = "domain"
 	DropReasonName          = "name"
 	DropReasonTXT           = "txt"
+	DropReasonSize          = "size"
 
 	reconfigureOK    = "ok"
 	reconfigureError = "error"
@@ -391,12 +393,14 @@ func build(f promauto.Factory, version string) *Metrics {
 // DropReasons lists every value the endpoints_dropped reason label can take.
 var DropReasons = []string{
 	DropReasonType,
+	DropReasonResource,
 	DropReasonSetIdentifier,
 	DropReasonWildcard,
 	DropReasonApex,
 	DropReasonDomain,
 	DropReasonName,
 	DropReasonTXT,
+	DropReasonSize,
 }
 
 // preCreateChildren creates the counter children whose label sets are closed,

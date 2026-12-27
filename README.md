@@ -133,6 +133,13 @@ Timeout budget, inner to outer — each layer must be shorter than the next:
 | external-dns `--webhook-provider-read-timeout`       | 30 s  |
 | Pod `terminationGracePeriodSeconds`                  | 180 s |
 
+Within a phase, the provider interleaves resources and handles one mutation
+per record set per round. Writes remain serial. When the plan needs removals,
+the first two phases and their verification share the first three quarters
+of the apply window (90 s by default). Removals can start sooner and use the
+original deadline. An incomplete replacement keeps its remaining rows until
+the next reconcile.
+
 The trailing reconfigure runs under its own context, so one apply can take up
 to `OPNSENSE_APPLY_TIMEOUT` plus `OPNSENSE_RECONFIGURE_TIMEOUT` — 165 s by
 default. `main` compares that sum against `SERVER_WRITE_TIMEOUT` at startup and
@@ -186,7 +193,18 @@ external-dns retry it forever. The reason set is closed, and it is the `reason`
 label on `externaldns_webhook_opnsense_endpoints_dropped_total`: `type` (not A,
 AAAA or TXT), `set-identifier`, `wildcard`, `apex` (the name equals a
 configured domain), `domain` (outside `OPNSENSE_DOMAINS`), `name` (any other
-split failure), `txt` (a TXT target failing the length or character rules).
+split failure), `txt` (a TXT target failing the length or character rules),
+`size` (more than 256 targets) and `resource` (an enforced resource limit).
+Direct creates and replacements have the same target limit. A delete can
+still clear a larger set.
+
+`OPNSENSE_MAX_RESOURCE_ENDPOINTS` defaults to 64 per nonempty resource
+label. The provider logs counts above that limit. Set
+`OPNSENSE_ENFORCE_RESOURCE_LIMIT=true` to keep the first endpoints by
+canonical name, record type, sorted targets and TTL. Unlabelled endpoints
+do not share a limit. With sync, a dropped endpoint can result in removal
+of existing records. Check target counts before rollout and resource counts
+before enabling enforcement.
 
 In the host part of a name (what is left of the configured domain) every label
 must be 1 to 63 bytes of letters, digits, `-` and `_`, and the whole name at

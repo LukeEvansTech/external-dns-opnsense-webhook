@@ -1,10 +1,12 @@
 package opnsense
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -126,7 +128,50 @@ func (p *Provider) AdjustEndpoints(in []*endpoint.Endpoint) ([]*endpoint.Endpoin
 		adj.RecordTTL = endpoint.TTL(clampTTL(e.RecordTTL))
 		out = append(out, adj)
 	}
-	return out, nil
+	return p.limitResources(out), nil
+}
+
+// limitResources ranks the adjusted copies only. Unlabelled endpoints have
+// no common owner and never share a limit. Log one summary per large group
+// even when enforcement is off, without using resource names as metric labels.
+func (p *Provider) limitResources(adjusted []*endpoint.Endpoint) []*endpoint.Endpoint {
+	groups := make(map[string][]*endpoint.Endpoint)
+	for _, e := range adjusted {
+		if id := e.Labels[endpoint.ResourceLabelKey]; id != "" {
+			groups[id] = append(groups[id], e)
+		}
+	}
+	limit := p.cfg.MaxResourceEndpoints
+	dropped := make(map[*endpoint.Endpoint]bool)
+	for id, group := range groups {
+		if len(group) <= limit {
+			continue
+		}
+		slog.Warn("resource exceeds endpoint limit", "resource", id, "count", len(group),
+			"limit", limit, "enforced", p.cfg.EnforceResourceLimit)
+		if !p.cfg.EnforceResourceLimit {
+			continue
+		}
+		for _, e := range group {
+			slices.Sort(e.Targets)
+		}
+		slices.SortStableFunc(group, compareEndpoints)
+		for _, e := range group[limit:] {
+			dropped[e] = true
+		}
+	}
+	if len(dropped) == 0 {
+		return adjusted
+	}
+	metrics.Get().EndpointsDroppedTotal.WithLabelValues(metrics.ProviderName, metrics.DropReasonResource).Add(float64(len(dropped)))
+	out := slices.DeleteFunc(adjusted, func(e *endpoint.Endpoint) bool { return dropped[e] })
+	slices.SortStableFunc(out, compareEndpoints)
+	return out
+}
+
+func compareEndpoints(a, b *endpoint.Endpoint) int {
+	return cmp.Or(cmp.Compare(a.DNSName, b.DNSName), cmp.Compare(a.RecordType, b.RecordType),
+		slices.Compare(a.Targets, b.Targets), cmp.Compare(a.RecordTTL, b.RecordTTL))
 }
 
 // dropReason names why an endpoint cannot be written, or "" when it can. The
@@ -142,6 +187,8 @@ func (p *Provider) AdjustEndpoints(in []*endpoint.Endpoint) ([]*endpoint.Endpoin
 // the registry's marker.
 func (p *Provider) dropReason(e *endpoint.Endpoint, name string) string {
 	switch {
+	case len(e.Targets) > maxEndpointTargets:
+		return metrics.DropReasonSize
 	case e.RecordType != recordTypeA && e.RecordType != recordTypeAAAA && e.RecordType != recordTypeTXT:
 		return metrics.DropReasonType
 	case e.SetIdentifier != "":

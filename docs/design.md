@@ -231,8 +231,13 @@ Algorithm:
   endpoint before any write. A TXT row rejected here counts as a failed write of
   phase 1 below.
 - **4. Phases**, each drained before the next, names inside a phase spread over
-  an `errgroup` with `SetLimit(APPLY_WORKERS)`, every step inside a name
-  sequential. That concurrency is orchestration only: the client holds one
+  an `errgroup` with `SetLimit(APPLY_WORKERS)`. Each key plans its row
+  changes once per phase. A round takes at most one mutation from each key,
+  interleaving resources and using the associated data name for registry
+  rows without a resource label. The next round waits for all workers.
+  If surplus will remain after row reuse, additions and their verification
+  end a quarter of the apply timeout before the original deadline. Removals
+  retain that deadline. The client holds one
   mutex across every `addHostOverride`, `setHostOverride` and
   `delHostOverride`, so the firewall never sees two mutating calls at once
   whatever `APPLY_WORKERS` is. OPNsense's config save is load-modify-write with
@@ -271,8 +276,9 @@ Algorithm:
   after it: a lost registry TXT blocks the data creates, a lost data delete
   keeps the registry row. `ApplyChanges` returns an error naming the write,
   and the next reconcile converges by I3. The rows that did land are still
-  reconfigured. The read is a safety net, not a gate: if it fails, that is
-  logged and the apply carries on.
+  reconfigured. A verification read interrupted by the phase deadline marks
+  its keys incomplete so removal keeps their remaining rows. Other read
+  failures are logged and the apply carries on.
 
 - **5. Deletes never cascade silently.** `delHostOverride` deletes the row's
   aliases with it, so a row with any enabled `_children` is never deleted by
@@ -339,9 +345,15 @@ Algorithm:
 ### 6.4 AdjustEndpoints()
 
 - Lower-case names, trim trailing dots, clamp TTL as in 6.3.
+- Limit each endpoint to 256 targets (`size`), including direct creates and
+  replacements at fold time. Deletes remain possible. Report groups over
+  `OPNSENSE_MAX_RESOURCE_ENDPOINTS` (64 by default) for each nonempty
+  resource label. With `OPNSENSE_ENFORCE_RESOURCE_LIMIT` enabled, drop
+  excess endpoints (`resource`) by canonical name, type, sorted targets and TTL.
 - Drop endpoints the provider cannot write, with a WARN and
   `externaldns_webhook_opnsense_endpoints_dropped_total{reason}`, so
-  external-dns never loops on them. The reason set is fixed: `type` (not
+  external-dns never loops on them. The other fixed reasons alongside
+  `size` and `resource` are `type` (not
   A/AAAA/TXT), `wildcard`, `set-identifier` (the provider has no set
   identifiers), `apex` (name equals a configured domain), `domain` (outside
   `OPNSENSE_DOMAINS`), `name` (any other split failure), `txt` (a source TXT

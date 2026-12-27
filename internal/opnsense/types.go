@@ -36,6 +36,8 @@ const (
 	maxNameBytes  = 253
 	// maxTTL is the Unbound model's IntegerField ceiling for ttl.
 	maxTTL = 2147483647
+	// One target needs one override. Deletes can still clear larger sets.
+	maxEndpointTargets = 256
 )
 
 // Config is the provider configuration, read from the environment.
@@ -56,6 +58,10 @@ type Config struct {
 	RetryMaxDelay      time.Duration `env:"OPNSENSE_RETRY_MAX_DELAY"             envDefault:"10s"`
 	RequestTimeout     time.Duration `env:"OPNSENSE_REQUEST_TIMEOUT"             envDefault:"20s"`
 	ReconfigureTimeout time.Duration `env:"OPNSENSE_RECONFIGURE_TIMEOUT"         envDefault:"45s"`
+
+	MaxResourceEndpoints int  `env:"OPNSENSE_MAX_RESOURCE_ENDPOINTS" envDefault:"64"`
+	EnforceResourceLimit bool `env:"OPNSENSE_ENFORCE_RESOURCE_LIMIT" envDefault:"false"`
+
 	// ApplyTimeout bounds the converge phases only. The trailing reconfigure
 	// runs on its own detached context, because a reload that has already
 	// started must not be abandoned half-way, so the worst case for one
@@ -104,6 +110,9 @@ func (c *Config) Validate() error {
 	}
 	if c.ReadAttempts < 1 {
 		return fmt.Errorf("OPNSENSE_READ_ATTEMPTS must be at least 1, got %d", c.ReadAttempts)
+	}
+	if c.MaxResourceEndpoints < 1 {
+		return errors.New("OPNSENSE_MAX_RESOURCE_ENDPOINTS must be positive")
 	}
 	if c.ApplyWorkers < 1 || c.ApplyWorkers > maxApplyWorkers {
 		return fmt.Errorf("OPNSENSE_APPLY_WORKERS must be between 1 and %d, got %d", maxApplyWorkers, c.ApplyWorkers)
