@@ -468,6 +468,14 @@ func (p *Provider) apply(ctx context.Context, changes *plan.Changes) error {
 	// for it, and the data rows it was to claim would be created with nothing
 	// recording who owns them.
 	gates[phaseTXTAdd] = txtGate
+	// Rejected and conflicting data deletes never reach the removal
+	// phase. Retain their claims just as for a failed delete there.
+	for _, e := range changes.Delete {
+		k := rowKey{name: normaliseName(e.DNSName), rr: e.RecordType}
+		if isData(k.rr) && sets[k] == nil {
+			gates[phaseDataRemove].block([]string{k.name})
+		}
+	}
 	for i, ph := range applyPhases {
 		selected := make([]*desiredSet, 0, len(keys))
 		held := 0

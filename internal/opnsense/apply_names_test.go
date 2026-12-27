@@ -152,3 +152,37 @@ func TestApply_MovedRowIsAnError(t *testing.T) {
 		t.Errorf("snapshot rows = %+v; want the row as it was read", rows)
 	}
 }
+
+func TestApply_RejectedDeleteKeepsOwnership(t *testing.T) {
+	for _, reason := range []string{"new apex", "conflicting create"} {
+		t.Run(reason, func(t *testing.T) {
+			f := fake.New(t)
+			p := testProvider(t, f)
+			changes := &plan.Changes{}
+			for _, host := range []string{"app", "other"} {
+				name := host + ".example.com"
+				changes.Delete = append(changes.Delete,
+					ep(name, "A", 0, "192.0.2.1"),
+					regTXT("a-"+name, label, name),
+				)
+			}
+			ctx := context.Background()
+			if err := p.ApplyChanges(ctx, &plan.Changes{Create: changes.Delete}); err != nil {
+				t.Fatal(err)
+			}
+			if reason == "new apex" {
+				p.cfg.Domains = append(p.cfg.Domains, "app.example.com")
+			} else {
+				changes.Create = []*endpoint.Endpoint{ep("app.example.com", "A", 0, "192.0.2.2")}
+			}
+			err := p.ApplyChanges(ctx, changes)
+			if err == nil || (reason == "new apex" && !errors.Is(err, ErrApexName)) {
+				t.Fatalf("expected a rejected data delete, got %v", err)
+			}
+			a, txt := rowsByKind(f)
+			if len(a) != 1 || a[0].Hostname != "app" || len(txt) != 1 || txt[0].Hostname != "a-app" {
+				t.Errorf("want only the retained pair, got %+v", f.Rows())
+			}
+		})
+	}
+}
