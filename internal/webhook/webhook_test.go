@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/LukeEvansTech/external-dns-opnsense-webhook/internal/metrics"
+
+	dto "github.com/prometheus/client_model/go"
 	"sigs.k8s.io/external-dns/endpoint"
 	"sigs.k8s.io/external-dns/plan"
 )
@@ -26,6 +29,7 @@ type fakeProvider struct {
 	domainFilter    endpoint.DomainFilterInterface
 
 	gotChanges *plan.Changes
+	adjusted   bool
 }
 
 func (f *fakeProvider) Records(_ context.Context) ([]*endpoint.Endpoint, error) {
@@ -39,6 +43,7 @@ func (f *fakeProvider) ApplyChanges(_ context.Context, changes *plan.Changes) er
 }
 
 func (f *fakeProvider) AdjustEndpoints(eps []*endpoint.Endpoint) ([]*endpoint.Endpoint, error) {
+	f.adjusted = true
 	if f.adjustEndpoints != nil {
 		return f.adjustEndpoints, f.adjustErr
 	}
@@ -240,6 +245,214 @@ func TestAdjustEndpoints_BadJSON(t *testing.T) {
 
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", rec.Code)
+	}
+}
+
+// droppedForSize reads the endpoints_dropped counter for the size reason.
+func droppedForSize(t *testing.T) float64 {
+	t.Helper()
+	var m dto.Metric
+	c := metrics.Get().EndpointsDroppedTotal.WithLabelValues(metrics.ProviderName, metrics.DropReasonSize)
+	if err := c.Write(&m); err != nil {
+		t.Fatalf("read counter: %v", err)
+	}
+
+	return m.GetCounter().GetValue()
+}
+
+// TestAdjustEndpoints_EndpointLimits covers the per-endpoint limits: an
+// endpoint over one of them is dropped alone, and its neighbours come back.
+func TestAdjustEndpoints_EndpointLimits(t *testing.T) {
+	// Not parallel: reads a process-wide counter before and after.
+	targets := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = "192.0.2.1"
+		}
+
+		return out
+	}
+	tests := []struct {
+		name string
+		e    *endpoint.Endpoint
+		kept bool
+	}{
+		{"at the target limit", endpoint.NewEndpoint("big.example.com", "A", targets(256)...), true},
+		{"over the target limit", endpoint.NewEndpoint("big.example.com", "A", targets(257)...), false},
+		{"over the size limit", endpoint.NewEndpoint("big.example.com", "TXT", strings.Repeat("x", maxEndpointBytes)), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, err := json.Marshal([]*endpoint.Endpoint{
+				endpoint.NewEndpoint("first.example.com", "A", "192.0.2.2"),
+				tt.e,
+				endpoint.NewEndpoint("last.example.com", "A", "192.0.2.3"),
+			})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			before := droppedForSize(t)
+
+			rec := httptest.NewRecorder()
+			New(&fakeProvider{}).AdjustEndpoints(rec, newRequest(http.MethodPost, "/adjustendpoints", body, map[string]string{
+				"Content-Type": string(mediaTypeVersion1),
+				"Accept":       string(mediaTypeVersion1),
+			}))
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			var out []*endpoint.Endpoint
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			names := make([]string, 0, len(out))
+			for _, e := range out {
+				names = append(names, e.DNSName)
+			}
+			want, wantDropped := "first.example.com last.example.com", 1.0
+			if tt.kept {
+				want, wantDropped = "first.example.com big.example.com last.example.com", 0
+			}
+			if got := strings.Join(names, " "); got != want {
+				t.Errorf("endpoints = %q, want %q", got, want)
+			}
+			if got := droppedForSize(t) - before; got != wantDropped {
+				t.Errorf("dropped counter moved by %v, want %v", got, wantDropped)
+			}
+		})
+	}
+}
+
+func TestEndpointByteLimitExcludesSeparators(t *testing.T) {
+	const prefix = "{\"dnsName\":\"app.example.com\",\"labels\":{\"note\":\""
+	const suffix = "\"}}"
+	value := prefix + strings.Repeat("x", maxEndpointBytes-len(prefix)-len(suffix)) + suffix
+	for _, sep := range []string{",", ", \n\t"} {
+		body := "[" + value + sep + value + "]"
+		req := newRequest(http.MethodPost, "/adjustendpoints", []byte(body), nil)
+		out, err := decodeEndpoints(req)
+		if err != nil || len(out) != 2 {
+			t.Fatalf("separator %q: got %d endpoints, err %v, want both", sep, len(out), err)
+		}
+	}
+}
+
+func TestAdjustEndpoints_BodyShapes(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"null is an empty set", "null", http.StatusOK},
+		{"empty array", "[]", http.StatusOK},
+		{"empty body", "", http.StatusBadRequest},
+		{"object", "{}", http.StatusBadRequest},
+		{"element of the wrong type", `["a.example.com"]`, http.StatusBadRequest},
+		{"array cut off", `[{"dnsName":"a.example.com"}`, http.StatusBadRequest},
+		{"wrong closing bracket", `[{"dnsName":"a.example.com"}}`, http.StatusBadRequest},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			rec := httptest.NewRecorder()
+			New(&fakeProvider{}).AdjustEndpoints(rec, newRequest(http.MethodPost, "/adjustendpoints", []byte(tt.body), map[string]string{
+				"Content-Type": string(mediaTypeVersion1),
+				"Accept":       string(mediaTypeVersion1),
+			}))
+
+			if rec.Code != tt.want {
+				t.Errorf("status = %d, want %d; body=%s", rec.Code, tt.want, rec.Body.String())
+			}
+		})
+	}
+}
+
+// TestBodyOverLimit pins the status for a body over SERVER_MAX_BODY_BYTES:
+// external-dns retries on 500 to 510 and exits on any other failure.
+func TestBodyOverLimit(t *testing.T) {
+	t.Parallel()
+	wh := New(&fakeProvider{})
+	eps := []*endpoint.Endpoint{
+		endpoint.NewEndpoint("a.example.com", "A", "192.0.2.1"),
+		endpoint.NewEndpoint("b.example.com", "A", "192.0.2.2"),
+	}
+	tests := []struct {
+		path    string
+		handler http.HandlerFunc
+		body    any
+	}{
+		{"/records", wh.ApplyChanges, &plan.Changes{Create: eps}},
+		{"/adjustendpoints", wh.AdjustEndpoints, eps},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			t.Parallel()
+			body, err := json.Marshal(tt.body)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			rec := httptest.NewRecorder()
+			req := newRequest(http.MethodPost, tt.path, body, map[string]string{
+				"Content-Type": string(mediaTypeVersion1),
+				"Accept":       string(mediaTypeVersion1),
+			})
+			req.Body = http.MaxBytesReader(rec, req.Body, int64(len(body)-1))
+
+			tt.handler(rec, req)
+
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Errorf("status = %d, want 503; body=%s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestPOSTBodyEnd(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		body any
+		ok   int
+	}{
+		{"/records", &plan.Changes{}, http.StatusNoContent},
+		{"/adjustendpoints", []*endpoint.Endpoint{}, http.StatusOK},
+		{"/adjustendpoints", nil, http.StatusOK},
+	} {
+		var buf bytes.Buffer
+		if err := json.NewEncoder(&buf).Encode(tc.body); err != nil {
+			t.Fatal(err)
+		}
+		for _, end := range []struct {
+			extra string
+			limit int
+			want  int
+		}{
+			{"", buf.Len() - 1, http.StatusServiceUnavailable},
+			{"", buf.Len(), tc.ok},
+			{"{}", buf.Len() + 2, http.StatusBadRequest},
+		} {
+			fp := &fakeProvider{}
+			wh := New(fp)
+			rec := httptest.NewRecorder()
+			req := newRequest(http.MethodPost, tc.path, []byte(buf.String()+end.extra), map[string]string{
+				"Content-Type": string(mediaTypeVersion1),
+				"Accept":       string(mediaTypeVersion1),
+			})
+			req.Body = http.MaxBytesReader(rec, req.Body, int64(end.limit))
+			if tc.path == "/records" {
+				wh.ApplyChanges(rec, req)
+			} else {
+				wh.AdjustEndpoints(rec, req)
+			}
+			called := fp.gotChanges != nil || fp.adjusted
+			if rec.Code != end.want || called != (end.want == tc.ok) {
+				t.Errorf("%s %q: limit %d, got %d, called %t, want %d", tc.path, buf.String(), end.limit, rec.Code, called, end.want)
+			}
+		}
 	}
 }
 

@@ -10,6 +10,10 @@ import (
 
 const maxPort = 65535
 
+// MaxEndpointTargets applies to source endpoints and direct writes.
+// Each target requires a separate host override.
+const MaxEndpointTargets = 256
+
 // Config holds configuration loaded from the process environment.
 //
 // Domain filters (DOMAIN_FILTER, REGEXP_DOMAIN_FILTER, etc.) are deliberately
@@ -28,10 +32,13 @@ type Config struct {
 	ServerWriteTimeout   time.Duration `env:"SERVER_WRITE_TIMEOUT"       envDefault:"180s"`
 	ServerIdleTimeout    time.Duration `env:"SERVER_IDLE_TIMEOUT"        envDefault:"120s"`
 	ServerMaxHeaderBytes int           `env:"SERVER_MAX_HEADER_BYTES"    envDefault:"65536"`
-	ServerMaxBodyBytes   int64         `env:"SERVER_MAX_BODY_BYTES"      envDefault:"5242880"`
-	HealthServerAddr     string        `env:"HEALTH_SERVER_ADDR"         envDefault:":8080"`
-	ReadinessCacheTTL    time.Duration `env:"READINESS_CACHE_TTL"        envDefault:"30s"`
-	PprofEnabled         bool          `env:"PPROF_ENABLED"              envDefault:"false"`
+	// 16 MiB is tens of thousands of endpoints. It stays below external-dns's
+	// own 32 MiB limit on the response, which carries the same endpoints back,
+	// and bounds memory: decoding needs several times the size of the body.
+	ServerMaxBodyBytes int64         `env:"SERVER_MAX_BODY_BYTES"      envDefault:"16777216"`
+	HealthServerAddr   string        `env:"HEALTH_SERVER_ADDR"         envDefault:":8080"`
+	ReadinessCacheTTL  time.Duration `env:"READINESS_CACHE_TTL"        envDefault:"30s"`
+	PprofEnabled       bool          `env:"PPROF_ENABLED"              envDefault:"false"`
 }
 
 // Init reads Config from the environment. Parse and validation errors fail

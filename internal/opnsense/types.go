@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/LukeEvansTech/external-dns-opnsense-webhook/internal/config"
 )
 
 // Record types the provider reads or writes. CNAME is read-only knowledge:
@@ -37,7 +39,7 @@ const (
 	// maxTTL is the Unbound model's IntegerField ceiling for ttl.
 	maxTTL = 2147483647
 	// One target needs one override. Deletes can still clear larger sets.
-	maxEndpointTargets = 256
+	maxEndpointTargets = config.MaxEndpointTargets
 )
 
 // Config is the provider configuration, read from the environment.

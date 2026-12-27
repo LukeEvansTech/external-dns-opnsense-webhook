@@ -230,8 +230,8 @@ func TestBuild_PreCreatesClosedSetChildren(t *testing.T) {
 		}
 		children[f.GetName()] = len(f.GetMetric())
 	}
-	if !reasons["txt"] || !reasons["registry"] {
-		t.Errorf("missing TXT drop reasons at startup: %v", reasons)
+	if !reasons["txt"] || !reasons["registry"] || !reasons["size"] || !reasons["resource"] {
+		t.Errorf("missing drop reasons at startup: %v", reasons)
 	}
 	want := map[string]int{
 		"externaldns_webhook_opnsense_delete_blocked_total":      1,

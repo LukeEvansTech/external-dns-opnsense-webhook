@@ -108,7 +108,7 @@ non-zero before the server starts.
 | `OPNSENSE_RECONFIGURE_TIMEOUT`                                                                        | `45s`                          | `service/reconfigure` stops and starts Unbound and waits up to 10 s for the pid.                                                                                                                                           |
 | `OPNSENSE_APPLY_TIMEOUT`                                                                              | `120s`                         | Budget for the converge phases of one `ApplyChanges`; the trailing reconfigure runs on its own `OPNSENSE_RECONFIGURE_TIMEOUT`, so one apply can take up to their sum. Detached from the request context (section 6.2).     |
 | `SERVER_HOST` / `SERVER_PORT`                                                                         | `localhost` / `8888`           | Webhook API, loopback only; external-dns reaches it inside the pod.                                                                                                                                                        |
-| `SERVER_READ_TIMEOUT` / `SERVER_READ_HEADER_TIMEOUT` / `SERVER_WRITE_TIMEOUT` / `SERVER_IDLE_TIMEOUT` | `60s` / `5s` / `180s` / `120s` | Write timeout exceeds the apply budget plus one reconfigure so a long batch is never cut off by the server; the binary refuses to start otherwise. 64 KiB headers, 5 MiB body.                                             |
+| `SERVER_READ_TIMEOUT` / `SERVER_READ_HEADER_TIMEOUT` / `SERVER_WRITE_TIMEOUT` / `SERVER_IDLE_TIMEOUT` | `60s` / `5s` / `180s` / `120s` | Write timeout exceeds the apply budget plus one reconfigure so a long batch is never cut off by the server; the binary refuses to start otherwise. 64 KiB headers, 16 MiB body.                                            |
 | `HEALTH_SERVER_ADDR`                                                                                  | `:8080`                        | `/healthz`, `/readyz`, `/metrics` on all interfaces. The external-dns chart's `http-webhook` container port is 8080, so kubelet probes and the ServiceMonitor land here. `/healthz` and `/readyz` are also served on 8888. |
 | `READINESS_CACHE_TTL`                                                                                 | `30s`                          |                                                                                                                                                                                                                            |
 | `LOG_LEVEL` / `LOG_FORMAT`                                                                            | `info` / `json`                | `text` for humans.                                                                                                                                                                                                         |
@@ -138,8 +138,8 @@ still carries close to a tenfold margin. OPNsense stores an uncompressed IPv6 li
 so A/AAAA targets are compared as written.
 
 Startup order: parse config, bind both listeners, then probe the firewall.
-external-dns negotiates `GET /` with five retries and exponential backoff
-(`provider/webhook/webhook.go`, v0.22.0) and exits fatally if none succeeds, so
+external-dns negotiates `GET /` with up to five attempts and exponential backoff
+(`provider/webhook/webhook.go`, v0.24.0) and exits fatally if none succeeds, so
 the listener must be up within a few seconds of container start regardless of
 the firewall. Firewall reachability gates `/readyz`, not the process.
 
@@ -152,8 +152,19 @@ Required OPNsense privileges for the API user:
 Unchanged from the UniFi adapter: `GET /` negotiates
 `application/external.dns.webhook+json;version=1` and returns the domain
 filter; `GET /records`; `POST /records` with `plan.Changes`, 204 on success;
-`POST /adjustendpoints`; strict media-type validation (406/415/400/413). Built
-against `sigs.k8s.io/external-dns v0.22.x` types only.
+`POST /adjustendpoints`; strict media-type validation (406/415/400). Built
+against `sigs.k8s.io/external-dns v0.24.0` types only.
+
+Both POST routes require one JSON value. The handler reads through trailing
+whitespace before calling the provider. A second value returns 400. A body
+over `SERVER_MAX_BODY_BYTES` returns 503. external-dns treats
+500 to 510 as a soft error that it logs and retries on its next pass, and exits
+on any other failure (`provider/webhook/webhook.go` and
+`controller/controller.go`, v0.24.0). The `/adjustendpoints` array is decoded
+one element at a time, and an endpoint over 256 targets or 64 KiB of JSON is
+dropped on its own with the reason `size`. Only the encoded element counts
+towards the byte limit. The provider applies section 6.4 to the remaining
+endpoints. Resource limits do not change the incoming body limit.
 
 ## 6. Provider semantics
 
@@ -358,10 +369,11 @@ Algorithm:
 
 - Lower-case names, trim trailing dots, clamp TTL as in 6.3.
 - Limit each endpoint to 256 targets (`size`), including direct creates and
-  replacements at fold time. Deletes remain possible. Report groups over
-  `OPNSENSE_MAX_RESOURCE_ENDPOINTS` (64 by default) for each nonempty
-  resource label. With `OPNSENSE_ENFORCE_RESOURCE_LIMIT` enabled, drop
-  excess endpoints (`resource`) by canonical name, type, sorted targets and TTL.
+  replacements at fold time. Deletes remain possible. After validation,
+  report groups over `OPNSENSE_MAX_RESOURCE_ENDPOINTS` (64 by default) for
+  each nonempty resource label. By default this only logs counts. With
+  `OPNSENSE_ENFORCE_RESOURCE_LIMIT` enabled, drop excess endpoints
+  (`resource`) by canonical name, type, sorted targets and TTL.
 - Drop endpoints the provider cannot write, with a WARN and
   `externaldns_webhook_opnsense_endpoints_dropped_total{reason}`, so
   external-dns never loops on them. The other fixed reasons alongside
@@ -474,7 +486,7 @@ credentials.
   write without saving it), and a record of the most write requests ever in
   flight at once.
 - Reconcile suite (`test/reconcile`, runs in CI): imports external-dns
-  v0.22.0's `plan`, `registry/txt` and `provider/webhook` client packages and
+  v0.24.0's `plan`, `registry/txt` and `provider/webhook` client packages and
   drives them against the real binary and the fake, so the planner, the TXT
   registry and the webhook protocol are all the pinned real code. Scenarios:
   create; a second reconcile is a no-op; target change; TTL change;
@@ -490,7 +502,7 @@ credentials.
   In a separate scenario, a name whose registry value is over 255
   bytes stays unwritten while another name is created, updated and deleted.
 - End-to-end (`-tags e2e`, CI on PRs): protocol level against the fake:
-  negotiate, records, apply with a create and a delete, 406/413, readiness
+  negotiate, records, apply with a create and a delete, 406/503, readiness
   reflecting upstream failure.
 - Integration (`-tags integration`, manual): against a real firewall with
   `extdns-itest-<label>-<rand>` names under a configured domain, sweep

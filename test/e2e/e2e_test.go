@@ -16,11 +16,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/LukeEvansTech/external-dns-opnsense-webhook/test/fake"
+	"sigs.k8s.io/external-dns/endpoint"
 )
 
 const mediaType = "application/external.dns.webhook+json;version=1"
@@ -142,7 +144,7 @@ func (h *harness) call(method, path string, body any, accept, contentType bool) 
 }
 
 func TestE2E_Protocol(t *testing.T) {
-	h := newHarness(t)
+	h := newHarness(t, "SERVER_MAX_BODY_BYTES=5242880")
 	h.fake.AddRow(fake.Row{Hostname: "existing", Domain: "example.com", RR: "A", Server: "192.0.2.5"})
 	h.fake.Reconfigure()
 	h.waitFor(h.healthURL+"/readyz", 200, 10*time.Second)
@@ -184,8 +186,8 @@ func TestE2E_Protocol(t *testing.T) {
 
 	big := map[string]any{"create": []map[string]any{{"dnsName": strings.Repeat("a", 6<<20), "recordType": "A"}}}
 	resp, _ = h.call(http.MethodPost, "/records", big, true, true)
-	if resp.StatusCode != 413 {
-		t.Errorf("oversize body = %d, want 413", resp.StatusCode)
+	if resp.StatusCode != 503 {
+		t.Errorf("oversize body = %d, want 503", resp.StatusCode)
 	}
 
 	for _, u := range []string{h.webhookURL + "/healthz", h.healthURL + "/healthz"} {
@@ -197,6 +199,35 @@ func TestE2E_Protocol(t *testing.T) {
 			t.Errorf("%s = %d", u, resp.StatusCode)
 		}
 		_ = resp.Body.Close()
+	}
+}
+
+func TestE2E_AdjustLimits(t *testing.T) {
+	h := newHarness(t, "OPNSENSE_MAX_RESOURCE_ENDPOINTS=1", "OPNSENSE_ENFORCE_RESOURCE_LIMIT=true")
+	h.waitFor(h.healthURL+"/readyz", 200, 10*time.Second)
+
+	// The first two names sort ahead of every valid candidate. Neither
+	// should consume the resource's slot, regardless of request order.
+	entry := func(host, resource string) *endpoint.Endpoint {
+		e := endpoint.NewEndpoint(host+".example.com", "TXT", `"value"`)
+		e.Labels[endpoint.ResourceLabelKey] = resource
+		return e
+	}
+	large := entry("a", "one")
+	large.Labels["note"] = strings.Repeat("x", 64<<10)
+	many := entry("b", "one")
+	many.Targets = slices.Repeat(many.Targets, 257)
+	in := []*endpoint.Endpoint{large, many, entry("z", "one"), entry("d", "two"), entry("C", "one")}
+	for range 2 {
+		resp, raw := h.call(http.MethodPost, "/adjustendpoints", in, true, true)
+		var out []*endpoint.Endpoint
+		if err := json.Unmarshal(raw, &out); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("adjust status %d, decode error %v", resp.StatusCode, err)
+		}
+		if len(out) != 2 || out[0].DNSName != "c.example.com" || out[1].DNSName != "d.example.com" {
+			t.Fatalf("expected one valid endpoint per resource, got %v", out)
+		}
+		slices.Reverse(in)
 	}
 }
 

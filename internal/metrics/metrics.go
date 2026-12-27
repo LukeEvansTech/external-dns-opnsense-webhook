@@ -19,7 +19,7 @@ const (
 	labelProvider = "provider"
 
 	// Reasons AdjustEndpoints drops an endpoint. The set is closed because it
-	// is a metric label; Provider.dropReason returns nothing outside it.
+	// is a metric label. The webhook and provider share DropReasonSize.
 	DropReasonType          = "type"
 	DropReasonResource      = "resource"
 	DropReasonSetIdentifier = "set-identifier"

@@ -81,7 +81,7 @@ func isProbePath(path string) bool {
 
 // limitBody wraps next so that each request body is capped at maxBytes. Any
 // attempt to read past that limit returns a *http.MaxBytesError, which the
-// handler can translate into a 413.
+// handler can translate into an error response.
 func limitBody(maxBytes int64) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
