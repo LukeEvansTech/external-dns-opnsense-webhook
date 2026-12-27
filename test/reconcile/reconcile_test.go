@@ -12,6 +12,7 @@ import (
 
 	"github.com/LukeEvansTech/external-dns-opnsense-webhook/test/fake"
 	"sigs.k8s.io/external-dns/endpoint"
+	"sigs.k8s.io/external-dns/registry"
 )
 
 // Scenarios use the harness, registry and converge helpers from harness_test.go.
@@ -333,14 +334,13 @@ func TestReconcile_Faults(t *testing.T) {
 		{
 			// The data row goes (phase 3) and the registry row does not
 			// (phase 4 fails), which is the one fault in this table that does
-			// not converge to a clean table. It is not a provider defect and
-			// no further reconcile can fix it: the TXT registry folds every
-			// heritage-bearing TXT into its ownership map instead of
-			// returning it as an endpoint, so the planner never sees a record
-			// to delete and the next plan is empty. The operator checks retained
-			// claims before reusing a name (design section 12).
-			// Pinned here so the day the provider or the registry
-			// does reap it, this case fails and says so.
+			// not converge to a clean table with the default settings. The TXT
+			// registry folds every heritage-bearing TXT into its ownership map
+			// instead of returning it as an endpoint, so the planner never sees
+			// a record to delete and the next plan is empty. The provider
+			// removes the row itself only when it knows the registry's owner
+			// (TestReconcile_RetainedClaim); without one it stays, and the
+			// operator checks it before reusing the name (design section 12).
 			name:            "A delete ok then TXT delete fails",
 			op:              fake.OpDel,
 			arm:             func(f *fake.Server) { f.Inject(fake.Fault{Op: fake.OpDel, Status: 500, Times: 1, SkipCalls: 1}) },
@@ -507,6 +507,86 @@ func TestReconcile_UnwritableRegistryRow(t *testing.T) {
 		}
 		assertUntouched(t, h.fake, fx)
 	}
+}
+
+// TestReconcile_RetainedClaim runs the review of registry rows without data
+// against the real registry and planner. Every plan after the failed TXT delete
+// is empty, so whatever happens to the row happens on a read.
+func TestReconcile_RetainedClaim(t *testing.T) {
+	// The wait before a removal is the apply budget: two seconds plus one.
+	const removedWithin = 15 * time.Second
+	retain := func(t *testing.T) (*harness, fixtures, registry.Registry) {
+		t.Helper()
+		h := newHarness(t, "OPNSENSE_RETRY_ATTEMPTS=1",
+			"OPNSENSE_TXT_OWNER_ID=main", "OPNSENSE_TXT_PREFIX=k8s.main.%{record_type}-",
+			"OPNSENSE_APPLY_TIMEOUT=2s", "OPNSENSE_RECONFIGURE_TIMEOUT=1s")
+		fx := seed(t, h.fake)
+		h.waitForReady(readyWithin)
+		reg := newRegistry(t, h.webhookURL)
+		converge(t, reg, []*endpoint.Endpoint{a(appName, 0, "192.0.2.1")}, 3)
+		h.fake.Inject(fake.Fault{Op: fake.OpDel, Status: 500, Times: 1, SkipCalls: 1})
+		if _, err := reconcileOnce(t, reg, nil); err == nil {
+			t.Fatal("the armed TXT delete fault did not fail the reconcile")
+		}
+		if n := txtRows(h.fake); n != 1 {
+			t.Fatalf("TXT rows for app = %d after the failed delete, want 1", n)
+		}
+		return h, fx, reg
+	}
+	emptyPlan := func(t *testing.T, reg registry.Registry) {
+		t.Helper()
+		if changed, err := reconcileOnce(t, reg, nil); err != nil || changed {
+			t.Fatalf("changed=%v err=%v, want an empty plan", changed, err)
+		}
+	}
+
+	t.Run("removed after a restart and empty plans", func(t *testing.T) {
+		h, fx, reg := retain(t)
+		h.restart()
+		h.waitForReady(readyWithin)
+		pollUntil(t, removedWithin, "the removal of the registry row", func() bool {
+			emptyPlan(t, reg)
+			return txtRows(h.fake) == 0
+		})
+		if txtServed(h.fake, appTXTName) {
+			t.Errorf("removed registry row still served: %+v", h.fake.Served())
+		}
+		converge(t, reg, []*endpoint.Endpoint{a(appName, 0, "192.0.2.2")}, 3)
+		if n := txtRows(h.fake); n != 1 || !servedHas(h.fake, appName, "A", "192.0.2.2") {
+			t.Errorf("TXT rows for app = %d, served %+v; want the name created again", n, h.fake.Served())
+		}
+		assertUntouched(t, h.fake, fx)
+	})
+
+	t.Run("name used again by external-dns", func(t *testing.T) {
+		h, fx, reg := retain(t)
+		converge(t, reg, []*endpoint.Endpoint{a(appName, 0, "192.0.2.2")}, 3)
+		if n := txtRows(h.fake); n != 1 || !servedHas(h.fake, appName, "A", "192.0.2.2") {
+			t.Fatalf("TXT rows for app = %d, served %+v; want the name created again", n, h.fake.Served())
+		}
+		converge(t, reg, nil, 3)
+		if n := txtRows(h.fake); n != 0 || servedHas(h.fake, appName, "A", "192.0.2.2") {
+			t.Errorf("TXT rows for app = %d, served %+v; want both rows gone", n, h.fake.Served())
+		}
+		assertUntouched(t, h.fake, fx)
+	})
+
+	t.Run("name used by a hand-made row", func(t *testing.T) {
+		h, fx, reg := retain(t)
+		emptyPlan(t, reg)
+		id := h.fake.AddRow(fake.Row{Hostname: "app", Domain: "example.com", RR: "A", Server: "192.0.2.70", Description: "device"})
+		for range 2 {
+			emptyPlan(t, reg)
+		}
+		kept := false
+		for _, r := range h.fake.Rows() {
+			kept = kept || r.UUID == id
+		}
+		if !kept {
+			t.Error("the hand-made row was removed")
+		}
+		assertUntouched(t, h.fake, fx)
+	})
 }
 
 func TestReconcile_RestartWithPendingReconfigure(t *testing.T) {

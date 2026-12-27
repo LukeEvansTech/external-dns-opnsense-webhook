@@ -46,6 +46,10 @@ provider:
             key: api-secret
       - name: OPNSENSE_DOMAINS
         value: example.com,internal.example.com
+      - name: OPNSENSE_TXT_OWNER_ID # same as txtOwnerId below
+        value: main
+      - name: OPNSENSE_TXT_PREFIX # same as txtPrefix below
+        value: k8s.main.%{record_type}-
     livenessProbe:
       httpGet:
         path: /healthz
@@ -106,6 +110,8 @@ bad value exits non-zero before either listener is bound.
 | `OPNSENSE_CA_CERT`                                                                                    | empty                          | PEM bundle path; wins over skip-verify. TLS 1.2 minimum.                                                                                                                                                                   |
 | `OPNSENSE_ADD_PTR`                                                                                    | `false`                        | Value of `addptr` on every managed A/AAAA row.                                                                                                                                                                             |
 | `OPNSENSE_OWNER_MARKER`                                                                               | `external-dns`                 | Written into `description` on every managed row, for operators filtering the grid and for the startup served-state check. Never used for ownership decisions.                                                              |
+| `OPNSENSE_TXT_OWNER_ID`                                                                               | empty                          | external-dns's `--txt-owner-id`. Set it to remove registry rows whose data is gone ([below](#registry-rows-without-data)). Empty: such rows are left alone.                                                                |
+| `OPNSENSE_TXT_PREFIX`                                                                                 | empty                          | external-dns's `--txt-prefix`, written the same way, `%{record_type}` included. Rejected without `OPNSENSE_TXT_OWNER_ID`.                                                                                                  |
 | `OPNSENSE_PAGE_SIZE`                                                                                  | `150`                          | `rowCount` per `searchHostOverride` page. 1 to 500.                                                                                                                                                                        |
 | `OPNSENSE_READ_ATTEMPTS`                                                                              | `3`                            | Full re-reads allowed when a paginated read is inconsistent. At least 1.                                                                                                                                                   |
 | `OPNSENSE_APPLY_WORKERS`                                                                              | `1`                            | Goroutines converging names in one apply phase, 1 to 32. Orchestration only: firewall writes are always serialised, as OPNsense's config save is unsafe under concurrent writes (2026-09-15 cutover: 2 of 282 adds lost).  |
@@ -243,9 +249,35 @@ other names are written. If it does not carry the registry's `ownedRecord`
 label, all data creates and updates wait for the next cycle.
 
 A data delete that cannot complete retains the registry rows for that name.
-Both address families share this check. Before reusing a name, check for
-retained claims as described in [the design](docs/design.md), section 12.
-The provider retries deletes only when they appear in a later plan.
+Both address families share this check. The provider retries it when it appears
+in a later plan.
+
+### Registry rows without data
+
+If the data of a name is deleted and the delete of its registry row then fails,
+external-dns never asks for that delete again. Set `OPNSENSE_TXT_OWNER_ID` and
+`OPNSENSE_TXT_PREFIX` to the values external-dns has for `txtOwnerId` and
+`txtPrefix`, and the provider finishes the work itself during later reads, also
+after a restart and when nothing else changes:
+
+- A registry row of that owner whose data is gone is left out of the records
+  returned to external-dns, so it does not claim data created there by hand.
+- It is removed once the name has had no data of any type, and no plan has
+  created any, for `OPNSENSE_APPLY_TIMEOUT` plus `OPNSENSE_RECONFIGURE_TIMEOUT`
+  (165 s by default).
+- `externaldns_webhook_opnsense_retained_claims` shows the rows that are not
+  removed: `waiting` for that time, `held` because something at the name keeps
+  them, or `unmatched` because the prefix does not settle which data they cover.
+  Many `unmatched` rows mean that the prefix is not the one they were written
+  with.
+
+A read that removes rows also reloads Unbound, so keep
+`--webhook-provider-read-timeout` at the 30 s shown above.
+
+Update both settings together with external-dns's own. Leave them unset with
+`txtSuffix` or encrypted registry values. While they are unset, and for `held`
+and `unmatched` rows, check for retained claims before reusing a name, as
+described in [the design](docs/design.md), section 12.
 
 ## Metrics
 
@@ -299,6 +331,11 @@ Read, apply and reconfigure:
   saved; `operation` is `create`, `update` or `delete`
 - `externaldns_webhook_opnsense_verify_reads_failed_total{provider}` — verification
   reads that failed, so that apply's writes went unverified
+- `externaldns_webhook_opnsense_retained_claims{provider,state}` — gauge, registry
+  rows without data that the last read did not remove; `state` is `waiting`,
+  `held` or `unmatched`
+- `externaldns_webhook_opnsense_retained_claims_removed_total{provider}` —
+  registry rows without data that a read removed
 
 Health of the whole loop:
 
@@ -309,7 +346,8 @@ Health of the whole loop:
 
 Worth alerting on: `externaldns_webhook_opnsense_pending_reconfigure` stuck at
 1, any increase in `externaldns_webhook_opnsense_delete_blocked_total` or
-`externaldns_webhook_opnsense_lost_writes_total`, and
+`externaldns_webhook_opnsense_lost_writes_total`,
+`externaldns_webhook_opnsense_retained_claims` staying above 0, and
 `externaldns_webhook_last_success_timestamp` going stale.
 
 ## Development

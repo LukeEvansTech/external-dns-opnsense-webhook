@@ -451,16 +451,21 @@ func sameSet(a, b *desiredSet) bool {
 	return true
 }
 
-// apply runs the four phases from the design: TXT add/set, data add/set, data
-// remove, TXT remove. Each phase drains before the next so a data row never
-// exists without its TXT row across a failure boundary. A TXT key the fold
-// rejected is already in the TXT add/set phase's gate before the phases run, so
-// a name is held back after an invalid registry row as after a failed write.
+// apply converges a fresh read of the table towards the plan.
 func (p *Provider) apply(ctx context.Context, changes *plan.Changes) error {
 	snap, err := p.client.Snapshot(ctx)
 	if err != nil {
 		return err
 	}
+	return p.applyTo(ctx, snap, changes)
+}
+
+// applyTo runs the four phases from the design: TXT add/set, data add/set, data
+// remove, TXT remove. Each phase drains before the next so a data row never
+// exists without its TXT row across a failure boundary. A TXT key the fold
+// rejected is already in the TXT add/set phase's gate before the phases run, so
+// a name is held back after an invalid registry row as after a failed write.
+func (p *Provider) applyTo(ctx context.Context, snap *Snapshot, changes *plan.Changes) error {
 	sets, errs, txtGate := p.foldChanges(changes)
 	run := &applyRun{p: p, snap: snap, sets: sets, errs: errs}
 

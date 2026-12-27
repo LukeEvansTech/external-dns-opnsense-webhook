@@ -265,14 +265,7 @@ func (s *Snapshot) Endpoints() []*endpoint.Endpoint {
 			if !child.enabled() {
 				continue
 			}
-			host, domain := child.Hostname, child.Domain
-			if host == "" {
-				host = r.Hostname
-			}
-			if domain == "" {
-				domain = r.Domain
-			}
-			put(joinName(host, domain), r.RR, r.target(), r.ttlValue())
+			put(r.childName(child), r.RR, r.target(), r.ttlValue())
 		}
 	}
 	keys := make([]rowKey, 0, len(groups))
