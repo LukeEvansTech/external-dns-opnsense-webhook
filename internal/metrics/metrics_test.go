@@ -212,13 +212,26 @@ func TestBuild_PreCreatesClosedSetChildren(t *testing.T) {
 		t.Fatalf("gather: %v", err)
 	}
 	children := map[string]int{}
+	reasons := map[string]bool{}
 	for _, f := range families {
 		for _, m := range f.GetMetric() {
 			if m.GetCounter() != nil && m.GetCounter().GetValue() != 0 {
 				t.Errorf("%s child starts at %v, want 0", f.GetName(), m.GetCounter().GetValue())
 			}
 		}
+		if f.GetName() == "externaldns_webhook_opnsense_endpoints_dropped_total" {
+			for _, m := range f.GetMetric() {
+				for _, label := range m.GetLabel() {
+					if label.GetName() == "reason" {
+						reasons[label.GetValue()] = true
+					}
+				}
+			}
+		}
 		children[f.GetName()] = len(f.GetMetric())
+	}
+	if !reasons["txt"] || !reasons["registry"] {
+		t.Errorf("missing TXT drop reasons at startup: %v", reasons)
 	}
 	want := map[string]int{
 		"externaldns_webhook_opnsense_delete_blocked_total":      1,

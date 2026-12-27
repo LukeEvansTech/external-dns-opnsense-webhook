@@ -357,7 +357,7 @@ Algorithm:
   A/AAAA/TXT), `wildcard`, `set-identifier` (the provider has no set
   identifiers), `apex` (name equals a configured domain), `domain` (outside
   `OPNSENSE_DOMAINS`), `name` (any other split failure), `txt` (a source TXT
-  target failing the TXT rule below).
+  target failing the TXT rule below), `registry` (a source ownership marker).
 - TXT rule (applied here for source TXT endpoints and again in 6.2 step 3 for
   registry rows, which do not pass through this call): exactly one pair of
   surrounding double quotes, a single character-string (no `"a" "b"`
@@ -368,8 +368,11 @@ Algorithm:
   increment `externaldns_webhook_opnsense_txt_invalid_total`; nothing is
   truncated.
 - A source TXT target that contains `heritage=external-dns`, the marker of the
-  registry's own rows, is dropped as `txt` too. Registry rows are not subject to
-  this.
+  registry's own rows, is dropped as `registry` after syntax validation.
+  Registry writes skip source adjustment. Before changing any row, a plain
+  TXT create at an existing registry key returns a conflict. The normal
+  phase gate handles it and the removal phase retains the key's rows.
+  An explicit update or a registry refresh can still reuse the old row.
 
 ## 7. Client and transport
 

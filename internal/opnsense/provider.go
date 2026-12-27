@@ -215,7 +215,7 @@ func (p *Provider) dropReason(e *endpoint.Endpoint, name string) string {
 				return metrics.DropReasonTXT
 			}
 			if strings.Contains(bare, registryMarker) {
-				return metrics.DropReasonTXT
+				return metrics.DropReasonRegistry
 			}
 		}
 	}

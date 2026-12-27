@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/LukeEvansTech/external-dns-opnsense-webhook/internal/metrics"
@@ -33,7 +34,8 @@ type desiredSet struct {
 	// gated out. The remove phase then leaves the key's surplus rows alone:
 	// dropping them would shrink a record set the plan meant to grow or
 	// replace, and could leave the name resolving to nothing.
-	failed bool
+	failed     bool
+	createOnly bool
 }
 
 type convergeMode int
@@ -282,7 +284,8 @@ func (p *Provider) foldChanges(changes *plan.Changes) (map[rowKey]*desiredSet, [
 	rejectedTXT := map[rowKey]bool{}
 	var errs []error
 
-	define := func(e *endpoint.Endpoint, empty bool) {
+	define := func(e *endpoint.Endpoint, op string) {
+		empty := op == changeDelete
 		name := normaliseName(e.DNSName)
 		host, domain, err := splitName(name, p.cfg.Domains)
 		if !empty && len(e.Targets) > maxEndpointTargets {
@@ -343,17 +346,19 @@ func (p *Provider) foldChanges(changes *plan.Changes) (map[rowKey]*desiredSet, [
 			conflicted[k] = true
 			return
 		}
+		// Identical definitions can include an explicit update.
+		set.createOnly = op == changeCreate && (sets[k] == nil || sets[k].createOnly)
 		sets[k] = set
 	}
 
 	for _, e := range changes.Delete {
-		define(e, true)
+		define(e, changeDelete)
 	}
 	for _, e := range changes.Create {
-		define(e, false)
+		define(e, changeCreate)
 	}
 	for _, e := range changes.UpdateNew {
-		define(e, false)
+		define(e, changeUpdate)
 	}
 	return sets, errs, len(rejectedTXT)
 }
@@ -536,10 +541,32 @@ func (p *Provider) converge(ctx context.Context, run *applyRun, set *desiredSet,
 	return p.addSet(ctx, run, set, existing)
 }
 
+// A registry create may refresh an orphan. A plain TXT create has no
+// authority to replace a registry row, even if another row already matches.
+func (set *desiredSet) conflictsWithRegistry(existing []*hostRow) bool {
+	if !set.createOnly || !isTXT(set.key.rr) {
+		return false
+	}
+	for target := range set.targets {
+		if strings.Contains(target, registryMarker) {
+			return false
+		}
+	}
+	for _, row := range existing {
+		if strings.Contains(row.bareTarget(), registryMarker) {
+			return true
+		}
+	}
+	return false
+}
+
 // addSet makes every desired target present: rows already carrying one are
 // brought into line, rows the plan no longer wants are reused for the targets
 // that have none, and only what is still missing is created.
 func (p *Provider) addSet(ctx context.Context, run *applyRun, set *desiredSet, existing []*hostRow) error {
+	if set.conflictsWithRegistry(existing) {
+		return fmt.Errorf("create TXT %s: existing registry row conflicts with the requested value", set.key.name)
+	}
 	byTarget := make(map[string]*hostRow, len(existing))
 	for _, r := range existing {
 		byTarget[r.bareTarget()] = r

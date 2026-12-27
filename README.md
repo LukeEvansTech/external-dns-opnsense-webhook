@@ -78,6 +78,10 @@ serviceMonitor:
   enabled: true
 ```
 
+If you enable the `crd` source and include TXT in the managed record types,
+grant write access to `DNSEndpoint` objects only to trusted writers. Using the
+TXT registry alone does not enable management of source TXT records.
+
 The chart maps `http-webhook` to container port 8080, which is this image's
 health and metrics listener; the webhook API on 8888 binds to loopback and is
 reached by external-dns inside the pod.
@@ -210,7 +214,9 @@ In the host part of a name (what is left of the configured domain) every label
 must be 1 to 63 bytes of letters, digits, `-` and `_`, and the whole name at
 most 253 bytes; any other name is dropped as `name`. A TXT target that contains
 `heritage=external-dns`, the marker of external-dns's own registry rows, is
-dropped as `txt`.
+dropped as `registry`. A create of plain TXT data at a key with a registry
+row reports a conflict and leaves the rows in place. Explicit updates and
+registry refreshes still work.
 
 ## Metrics
 

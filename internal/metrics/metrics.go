@@ -27,6 +27,7 @@ const (
 	DropReasonApex          = "apex"
 	DropReasonDomain        = "domain"
 	DropReasonName          = "name"
+	DropReasonRegistry      = "registry"
 	DropReasonTXT           = "txt"
 	DropReasonSize          = "size"
 
@@ -399,6 +400,7 @@ var DropReasons = []string{
 	DropReasonApex,
 	DropReasonDomain,
 	DropReasonName,
+	DropReasonRegistry,
 	DropReasonTXT,
 	DropReasonSize,
 }
