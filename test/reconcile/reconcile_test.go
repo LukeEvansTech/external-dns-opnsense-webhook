@@ -337,9 +337,9 @@ func TestReconcile_Faults(t *testing.T) {
 			// no further reconcile can fix it: the TXT registry folds every
 			// heritage-bearing TXT into its ownership map instead of
 			// returning it as an endpoint, so the planner never sees a record
-			// to delete and the next plan is empty. The design accepts orphan
-			// registry rows as harmless; the operator's migration tooling
-			// lists them. Pinned here so the day the provider or the registry
+			// to delete and the next plan is empty. The operator checks retained
+			// claims before reusing a name (design section 12).
+			// Pinned here so the day the provider or the registry
 			// does reap it, this case fails and says so.
 			name:            "A delete ok then TXT delete fails",
 			op:              fake.OpDel,
@@ -460,6 +460,52 @@ func TestReconcile_Faults(t *testing.T) {
 			}
 			assertUntouched(t, h.fake, fx)
 		})
+	}
+}
+
+// TestReconcile_UnwritableRegistryRow runs the per-name gate against the real
+// TXT registry: which data name a registry row covers reaches the provider only
+// as an endpoint label over the webhook, so a fake plan cannot show that it
+// arrives. The name whose registry value is over the limit stays unwritten on
+// every reconcile, and the other name is created, updated and deleted as if it
+// were alone.
+func TestReconcile_UnwritableRegistryRow(t *testing.T) {
+	const longName = "long.example.com"
+	h := newHarness(t)
+	fx := seed(t, h.fake)
+	h.waitForReady(readyWithin)
+	reg := newRegistry(t, h.webhookURL)
+
+	long := func() *endpoint.Endpoint {
+		e := a(longName, 0, "192.0.2.9")
+		e.Labels[endpoint.ResourceLabelKey] = "gateway-httproute/network/" + strings.Repeat("n", 253)
+		return e
+	}
+	steps := []struct {
+		name string
+		app  []*endpoint.Endpoint
+	}{
+		{"create", []*endpoint.Endpoint{a(appName, 0, "192.0.2.1")}},
+		{"update", []*endpoint.Endpoint{a(appName, 300, "192.0.2.2")}},
+		{"delete", nil},
+	}
+	for _, st := range steps {
+		if _, err := reconcileOnce(t, reg, append(st.app, long())); err == nil {
+			t.Fatalf("%s: the unwritable registry row was not reported", st.name)
+		}
+		for _, target := range []string{"192.0.2.1", "192.0.2.2"} {
+			want := len(st.app) > 0 && st.app[0].Targets[0] == target
+			if got := servedHas(h.fake, appName, "A", target); got != want {
+				t.Errorf("%s: %s -> %s served = %v, want %v", st.name, appName, target, got, want)
+			}
+		}
+		if n := txtRows(h.fake); n != len(st.app) {
+			t.Errorf("%s: TXT rows for app = %d, want %d", st.name, n, len(st.app))
+		}
+		if servedHas(h.fake, longName, "A", "192.0.2.9") {
+			t.Errorf("%s: %s is served without a registry row", st.name, longName)
+		}
+		assertUntouched(t, h.fake, fx)
 	}
 }
 

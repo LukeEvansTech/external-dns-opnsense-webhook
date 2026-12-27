@@ -55,6 +55,39 @@ func TestApplyTargetLimit(t *testing.T) {
 	}
 }
 
+func TestOversizedTXTGate(t *testing.T) {
+	for _, order := range []string{"first", "last"} {
+		t.Run(order, func(t *testing.T) {
+			f := fake.New(t)
+			p := testProvider(t, f)
+			domain := p.cfg.Domains[0]
+			key := joinName("registry", domain)
+			data := make([]*endpoint.Endpoint, 0, 4)
+			for _, host := range []string{"one", "two", "three", "other"} {
+				data = append(data, ep(joinName(host, domain), recordTypeA, 0, dataTypes[0].first))
+			}
+			// Identical writes can represent multiple data names. An oversized
+			// definition invalidates them all, in either order.
+			txt := []*endpoint.Endpoint{
+				regTXT(key, label, data[0].DNSName),
+				regTXT(key, label, data[1].DNSName),
+				regTXT(key, label, data[2].DNSName),
+			}
+			txt[2].Targets = slices.Repeat(txt[2].Targets, maxEndpointTargets+1)
+			if order == "first" {
+				slices.Reverse(txt)
+			}
+			changes := &plan.Changes{Create: data, UpdateNew: txt}
+			if err := p.ApplyChanges(context.Background(), changes); err == nil || !strings.Contains(err.Error(), "targets") {
+				t.Fatalf("expected target limit, got %v", err)
+			}
+			if rows := f.Rows(); len(rows) != 1 || rows[0].Hostname != "other" || rows[0].RR != recordTypeA {
+				t.Fatalf("expected only the independent write, got %+v", rows)
+			}
+		})
+	}
+}
+
 func TestResourceLimit(t *testing.T) {
 	p := testProvider(t, fake.New(t))
 	in := make([]*endpoint.Endpoint, 0, 131)
