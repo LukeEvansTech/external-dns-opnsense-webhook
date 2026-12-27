@@ -17,7 +17,7 @@ func validConfig() Config {
 		PageSize: 150, ReadAttempts: 3, ApplyWorkers: 4,
 		RetryAttempts: 3, RetryInitialDelay: 500 * time.Millisecond, RetryMaxDelay: 10 * time.Second,
 		RequestTimeout: 20 * time.Second, ReconfigureTimeout: 45 * time.Second, ApplyTimeout: 120 * time.Second,
-		OwnerMarker: "external-dns",
+		OwnerMarker: "external-dns", MaxResourceEndpoints: 64,
 	}
 }
 
@@ -39,6 +39,7 @@ func TestConfig_ValidateRejects(t *testing.T) {
 		{"host without scheme", func(c *Config) { c.Host = "fw.example.com" }},
 		{"page size zero", func(c *Config) { c.PageSize = 0 }},
 		{"page size too large", func(c *Config) { c.PageSize = 501 }},
+		{"resource limit zero", func(c *Config) { c.MaxResourceEndpoints = 0 }},
 		{"workers zero", func(c *Config) { c.ApplyWorkers = 0 }},
 		{"workers too large", func(c *Config) { c.ApplyWorkers = 33 }},
 		{"read attempts zero", func(c *Config) { c.ReadAttempts = 0 }},
@@ -82,6 +83,9 @@ func TestConfig_DefaultsFromEnv(t *testing.T) {
 	}
 	if c.PageSize != 150 || c.ApplyWorkers != 1 || c.ReadAttempts != 3 || c.AddPTR || c.SkipTLSVerify {
 		t.Errorf("defaults wrong: %+v", c)
+	}
+	if c.MaxResourceEndpoints != 64 || c.EnforceResourceLimit {
+		t.Error("expected a report-only resource limit of 64")
 	}
 	if c.RequestTimeout != 20*time.Second || c.ReconfigureTimeout != 45*time.Second || c.ApplyTimeout != 120*time.Second {
 		t.Errorf("timeout defaults wrong: %+v", c)

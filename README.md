@@ -78,6 +78,10 @@ serviceMonitor:
   enabled: true
 ```
 
+If you enable the `crd` source and include TXT in the managed record types,
+grant write access to `DNSEndpoint` objects only to trusted writers. Using the
+TXT registry alone does not enable management of source TXT records.
+
 The chart maps `http-webhook` to container port 8080, which is this image's
 health and metrics listener; the webhook API on 8888 binds to loopback and is
 reached by external-dns inside the pod.
@@ -133,6 +137,13 @@ Timeout budget, inner to outer — each layer must be shorter than the next:
 | external-dns `--webhook-provider-read-timeout`       | 30 s  |
 | Pod `terminationGracePeriodSeconds`                  | 180 s |
 
+Within a phase, the provider interleaves resources and handles one mutation
+per record set per round. Writes remain serial. When the plan needs removals,
+the first two phases and their verification share the first three quarters
+of the apply window (90 s by default). Removals can start sooner and use the
+original deadline. An incomplete replacement keeps its remaining rows until
+the next reconcile.
+
 The trailing reconfigure runs under its own context, so one apply can take up
 to `OPNSENSE_APPLY_TIMEOUT` plus `OPNSENSE_RECONFIGURE_TIMEOUT` — 165 s by
 default. `main` compares that sum against `SERVER_WRITE_TIMEOUT` at startup and
@@ -186,13 +197,26 @@ external-dns retry it forever. The reason set is closed, and it is the `reason`
 label on `externaldns_webhook_opnsense_endpoints_dropped_total`: `type` (not A,
 AAAA or TXT), `set-identifier`, `wildcard`, `apex` (the name equals a
 configured domain), `domain` (outside `OPNSENSE_DOMAINS`), `name` (any other
-split failure), `txt` (a TXT target failing the length or character rules).
+split failure), `txt` (a TXT target failing the length or character rules),
+`size` (more than 256 targets) and `resource` (an enforced resource limit).
+Direct creates and replacements have the same target limit. A delete can
+still clear a larger set.
+
+`OPNSENSE_MAX_RESOURCE_ENDPOINTS` defaults to 64 per nonempty resource
+label. The provider logs counts above that limit. Set
+`OPNSENSE_ENFORCE_RESOURCE_LIMIT=true` to keep the first endpoints by
+canonical name, record type, sorted targets and TTL. Unlabelled endpoints
+do not share a limit. With sync, a dropped endpoint can result in removal
+of existing records. Check target counts before rollout and resource counts
+before enabling enforcement.
 
 In the host part of a name (what is left of the configured domain) every label
 must be 1 to 63 bytes of letters, digits, `-` and `_`, and the whole name at
 most 253 bytes; any other name is dropped as `name`. A TXT target that contains
 `heritage=external-dns`, the marker of external-dns's own registry rows, is
-dropped as `txt`.
+dropped as `registry`. A create of plain TXT data at a key with a registry
+row reports a conflict and leaves the rows in place. Explicit updates and
+registry refreshes still work.
 
 ## Metrics
 

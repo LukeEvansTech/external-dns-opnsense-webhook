@@ -16,6 +16,46 @@ func rawEP(name, rr, target string) *endpoint.Endpoint {
 	return &endpoint.Endpoint{DNSName: name, RecordType: rr, Targets: endpoint.Targets{target}}
 }
 
+func TestPlainAddressLabels_Spelling(t *testing.T) {
+	if !hasPlainAddressLabels(" App_1. ", "app_1") {
+		t.Error("expected mixed ASCII case to be accepted")
+	}
+	if hasPlainAddressLabels("\u212a", "k") {
+		t.Error("expected the original label to be ASCII")
+	}
+}
+
+func TestFoldChanges_PlainAddressLabels(t *testing.T) {
+	cfg := validConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	p := &Provider{cfg: &cfg}
+	name := joinName("k8s:a-app", cfg.Domains[0])
+	txt := rawEP(name, recordTypeTXT, label)
+	for _, dt := range dataTypes {
+		t.Run(dt.rr, func(t *testing.T) {
+			addr := rawEP(name, dt.rr, dt.first)
+			for op, changes := range map[string]*plan.Changes{
+				"create": {Create: []*endpoint.Endpoint{addr, txt}},
+				"update": {UpdateNew: []*endpoint.Endpoint{addr, txt}},
+			} {
+				sets, errs, _ := p.foldChanges(changes)
+				if len(errs) != 1 || !errors.Is(errs[0], ErrNameInvalid) {
+					t.Errorf("%s: errors = %v, want one invalid address name", op, errs)
+				}
+				if len(sets) != 1 || sets[rowKey{name: name, rr: recordTypeTXT}] == nil {
+					t.Errorf("%s: sets = %v, want only the registry row", op, sets)
+				}
+			}
+			sets, errs, _ := p.foldChanges(&plan.Changes{Delete: []*endpoint.Endpoint{addr}})
+			if len(errs) != 0 || sets[rowKey{name: name, rr: dt.rr}] == nil {
+				t.Errorf("delete: sets = %v, errors = %v, want the address removal", sets, errs)
+			}
+		})
+	}
+}
+
 // TestApply_InvalidTXTNameBlocksDataCreates holds invariant I1 for a registry
 // TXT whose name cannot be written: it counts like an invalid value, so the
 // data create waits, and the next plan with a valid name converges both rows.

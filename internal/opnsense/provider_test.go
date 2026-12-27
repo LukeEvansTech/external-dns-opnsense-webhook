@@ -180,10 +180,10 @@ func TestProvider_SourceTXTMarker(t *testing.T) {
 		targets []string
 		reason  string
 	}{
-		{"registry value", []string{label}, "txt"},
-		{"marker alone", []string{`"heritage=external-dns"`}, "txt"},
-		{"marker after other text", []string{`"note=1,heritage=external-dns,external-dns/owner=main"`}, "txt"},
-		{"second target", []string{`"ok"`, label}, "txt"},
+		{"registry value", []string{label}, "registry"},
+		{"marker alone", []string{`"heritage=external-dns"`}, "registry"},
+		{"marker after other text", []string{`"note=1,heritage=external-dns,external-dns/owner=main"`}, "registry"},
+		{"second target", []string{`"ok"`, label}, "registry"},
 		{"no quotes", []string{stripTXTQuotes(label)}, "txt"},
 		{"two pairs of quotes", []string{`"` + label + `"`}, "txt"},
 		{"escaped quotes", []string{`"\"heritage=external-dns\""`}, "txt"},
