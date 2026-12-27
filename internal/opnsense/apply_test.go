@@ -642,6 +642,52 @@ func TestApply_GateIsPerName(t *testing.T) {
 	}
 }
 
+func TestApply_RejectedTXTDefinitionsHoldData(t *testing.T) {
+	const key = "a-app.example.com"
+	missing := regTXT(key, label, "app.example.com")
+	missing.Targets = nil
+	for _, tc := range []struct {
+		name string
+		txt  []*endpoint.Endpoint
+		want int
+	}{
+		{"conflict and later duplicate", []*endpoint.Endpoint{
+			regTXT(key, label, "app.example.com"),
+			regTXT(key, `"different"`, "other.example.com"),
+			regTXT(key, label, "third.example.com"),
+		}, 0},
+		{"source and registry", []*endpoint.Endpoint{
+			ep(key, "TXT", 0, `"plain"`),
+			regTXT(key, label, "app.example.com"),
+		}, 0},
+		{"no targets", []*endpoint.Endpoint{missing}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fake.New(t)
+			p := testProvider(t, f)
+			data := []*endpoint.Endpoint{
+				ep("app.example.com", "A", 0, "192.0.2.1"),
+				ep("other.example.com", "A", 0, "192.0.2.2"),
+				ep("third.example.com", "A", 0, "192.0.2.3"),
+			}
+			changes := &plan.Changes{Create: append(data, tc.txt...)}
+			err := p.ApplyChanges(context.Background(), changes)
+			if err == nil || errors.Is(err, ErrTXTInvalid) {
+				t.Fatalf("expected a conflict or missing targets, got %v", err)
+			}
+			a, txt := rowsByKind(f)
+			if len(a) != tc.want || len(txt) != 0 {
+				t.Fatalf("rows = %+v, want %d data rows only", f.Rows(), tc.want)
+			}
+			for _, r := range a {
+				if r.Hostname == "app" {
+					t.Error("wrote data for a rejected registry row")
+				}
+			}
+		})
+	}
+}
+
 func TestApply_RejectsUnwritablePlans(t *testing.T) {
 	cases := []struct {
 		name    string

@@ -356,10 +356,16 @@ func (p *Provider) foldChanges(changes *plan.Changes) (map[rowKey]*desiredSet, [
 		}
 		if !empty && len(e.Targets) == 0 {
 			errs = append(errs, fmt.Errorf("%s %s: no targets", e.RecordType, name))
+			if isTXT(e.RecordType) {
+				txtGate.block(dataNamesOf(e, name))
+			}
 			return
 		}
 		k := rowKey{name: name, rr: e.RecordType}
 		if conflicted[k] {
+			if !empty && isTXT(k.rr) {
+				txtGate.block(dataNamesOf(e, name))
+			}
 			return
 		}
 		set := &desiredSet{
@@ -390,6 +396,16 @@ func (p *Provider) foldChanges(changes *plan.Changes) (map[rowKey]*desiredSet, [
 		if prev, dup := sets[k]; dup {
 			if !sameSet(prev, set) {
 				errs = append(errs, fmt.Errorf("%s %s: the plan describes this record two ways", e.RecordType, name))
+				// A conflict discards both definitions. Only writes
+				// (non-empty target sets) were to establish ownership.
+				if isTXT(k.rr) {
+					if len(prev.targets) != 0 {
+						txtGate.block(prev.dataNames)
+					}
+					if !empty {
+						txtGate.block(set.dataNames)
+					}
+				}
 				delete(sets, k)
 				conflicted[k] = true
 				return
