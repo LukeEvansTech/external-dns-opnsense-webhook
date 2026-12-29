@@ -145,6 +145,56 @@ func TestSnapshot_EmptyTable(t *testing.T) {
 	}
 }
 
+// TestSnapshot_EmptyNeedsProof covers replies that look empty without saying
+// so. An empty snapshot makes external-dns plan every record as new, so only an
+// explicit total of 0 without rows may produce one.
+func TestSnapshot_EmptyNeedsProof(t *testing.T) {
+	const (
+		contradiction = `{"rows":[{"uuid":"1","enabled":"1","hostname":"a","domain":"example.com","rr":"A","server":"192.0.2.1"}],"total":0}`
+		consistent    = `{"rows":[{"uuid":"1","enabled":"1","hostname":"a","domain":"example.com","rr":"A","server":"192.0.2.1"}],"total":1}`
+		noTotal       = `{"rows":[]}`
+		empty         = `{"rows":[],"total":0}`
+	)
+	cases := []struct {
+		name     string
+		replies  []string // the last one repeats
+		wantErr  bool
+		wantRows int
+		wantHits int32
+	}{
+		{"rowsUnderZeroTotalThenConsistent", []string{contradiction, consistent}, false, 1, 2},
+		{"rowsUnderZeroTotalEveryTime", []string{contradiction}, true, 0, 3},
+		{"noTotalThenConsistent", []string{noTotal, consistent}, false, 1, 2},
+		{"noTotalEveryTime", []string{noTotal}, true, 0, 3},
+		{"emptyObject", []string{`{}`}, true, 0, 3},
+		{"nullTotal", []string{`{"rows":[],"total":null}`}, true, 0, 3},
+		{"explicitlyEmpty", []string{empty}, false, 0, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				i := min(int(hits.Add(1)), len(tc.replies)) - 1
+				_, _ = w.Write([]byte(tc.replies[i]))
+			}))
+			t.Cleanup(srv.Close)
+			c := testClient(t, srv.URL)
+			c.cfg.ReadAttempts = 3
+
+			snap, err := c.Snapshot(context.Background())
+			if tc.wantErr != errors.Is(err, ErrInconsistentRead) || (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, want ErrInconsistentRead: %v", err, tc.wantErr)
+			}
+			if err == nil && len(snap.rows) != tc.wantRows {
+				t.Errorf("rows = %d, want %d", len(snap.rows), tc.wantRows)
+			}
+			if hits.Load() != tc.wantHits {
+				t.Errorf("reads = %d, want %d", hits.Load(), tc.wantHits)
+			}
+		})
+	}
+}
+
 func TestSnapshot_EndpointsOrderStable(t *testing.T) {
 	f := fake.New(t)
 	f.AddRow(fake.Row{Hostname: "b", Domain: "example.com", RR: "A", Server: "192.0.2.2"})
