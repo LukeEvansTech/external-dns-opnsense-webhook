@@ -46,8 +46,13 @@ const label = `"heritage=external-dns,external-dns/owner=main,external-dns/resou
 
 func testProvider(t *testing.T, f *fake.Server) *Provider {
 	t.Helper()
+	return testProviderAt(t, f.URL())
+}
+
+func testProviderAt(t *testing.T, host string) *Provider {
+	t.Helper()
 	cfg := validConfig()
-	cfg.Host = f.URL()
+	cfg.Host = host
 	cfg.RetryInitialDelay = 1e6
 	cfg.RetryMaxDelay = 5e6
 	if err := cfg.Validate(); err != nil {

@@ -2,9 +2,14 @@ package opnsense
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/LukeEvansTech/external-dns-opnsense-webhook/test/fake"
@@ -332,4 +337,90 @@ func TestProvider_ReconfigureSerialised(t *testing.T) {
 	if p.pending.Load() {
 		t.Error("pending still set after a successful repair")
 	}
+}
+
+// TestProvider_RecordsWaitsForApply pauses an apply between its registry row
+// and its data row. A read in that gap must neither return nor publish the
+// half-written table.
+func TestProvider_RecordsWaitsForApply(t *testing.T) {
+	f := fake.New(t)
+	paused, release := make(chan struct{}), make(chan struct{})
+	var adds atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/addHostOverride") && adds.Add(1) == 2 {
+			close(paused)
+			<-release
+		}
+		f.Handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	resume := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(resume)
+	p := testProviderAt(t, srv.URL)
+
+	applied := make(chan error, 1)
+	go func() {
+		applied <- p.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{
+			regTXT("k8s.main.a-app.example.com", label, "app.example.com"),
+			ep("app.example.com", "A", 0, "192.0.2.1"),
+		}})
+	}()
+	select {
+	case <-paused:
+	case err := <-applied:
+		t.Fatalf("apply ended before its data write: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if eps, err := p.Records(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("read during the apply = %v, %v; want a deadline error", eps, err)
+	}
+	if f.Reconfigures() != 0 {
+		t.Errorf("reconfigures = %d during the apply, want 0", f.Reconfigures())
+	}
+
+	type result struct {
+		eps []*endpoint.Endpoint
+		err error
+	}
+	read := make(chan result, 1)
+	go func() {
+		eps, err := p.Records(context.Background())
+		read <- result{eps, err}
+	}()
+	resume()
+	if err := <-applied; err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	got := <-read
+	if got.err != nil {
+		t.Fatalf("read after the apply: %v", got.err)
+	}
+	if len(got.eps) != 2 {
+		t.Errorf("endpoints = %v, want the registry row and its data", got.eps)
+	}
+	if f.Reconfigures() != 1 {
+		t.Errorf("reconfigures = %d, want exactly 1", f.Reconfigures())
+	}
+}
+
+// TestProvider_ReadLockWaitIsBounded checks that a read gives up by itself when
+// the caller set no deadline.
+func TestProvider_ReadLockWaitIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &Provider{applyMu: newTableLock()}
+		p.applyMu.Lock()
+		start := time.Now()
+		if err := p.lockForRead(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want a deadline error", err)
+		}
+		if waited := time.Since(start); waited != readLockWait {
+			t.Errorf("waited %s, want %s", waited, readLockWait)
+		}
+		p.applyMu.Unlock()
+		if err := p.lockForRead(context.Background()); err != nil {
+			t.Errorf("free lock: %v", err)
+		}
+	})
 }
