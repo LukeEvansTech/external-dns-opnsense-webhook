@@ -170,6 +170,10 @@ func (r hostRow) target() string {
 	}
 }
 
+// totalAbsent is a searchPage's Total when the response carried none. It has to
+// differ from 0, which says the table is empty.
+const totalAbsent = -1
+
 // searchPage is the searchHostOverride response envelope.
 //
 //nolint:tagliatelle // OPNsense field names cannot be changed

@@ -198,7 +198,7 @@ func (c *Client) SearchHostOverrides(ctx context.Context, current, rowCount int)
 	if err != nil {
 		return searchPage{}, &DataError{Operation: opSearchHostOverride, Err: err}
 	}
-	var page searchPage
+	page := searchPage{Total: totalAbsent}
 	if err := c.do(ctx, opSearchHostOverride, http.MethodPost, pathSearch, body, &page, maxResponseBytes); err != nil {
 		return searchPage{}, err
 	}

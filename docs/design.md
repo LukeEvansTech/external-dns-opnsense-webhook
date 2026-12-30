@@ -175,8 +175,8 @@ endpoints. Resource limits do not change the incoming body limit.
   OPNsense appends each row's uuid to its sort key (`ArrayField::sortedBy`), so
   the order is total and deterministic for an unchanged table. Offset
   pagination gives no snapshot guarantee, so a read is accepted only if all of
-  these hold: `total` is identical on every page; no page before the last is
-  empty; the page count does not exceed `ceil(total / PAGE_SIZE) + 1`; and the
+  these hold: `total` is present and identical on every page; a page with a
+  `total` of 0 carries no rows; no page before the last is empty; the page count does not exceed `ceil(total / PAGE_SIZE) + 1`; and the
   number of unique uuids collected, counted before any filtering, equals
   `total`. Otherwise the whole read restarts, up to `OPNSENSE_READ_ATTEMPTS`,
   then `Records()` returns an error. A partial table is never returned and
