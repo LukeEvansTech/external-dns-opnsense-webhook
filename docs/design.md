@@ -224,9 +224,11 @@ provider keeps four invariants:
 
 Algorithm:
 
-- **1. Single writer.** One `sync.Mutex` serialises `ApplyChanges`;
+- **1. Single writer.** One lock serialises `ApplyChanges` and `Records()`;
   external-dns is sequential, so a second request only ever arrives after a
-  client timeout, and it waits. The apply runs under
+  client timeout or restart. A second apply waits. A read waits up to 10 s and
+  then returns an error, which external-dns retries on its next pass, so it
+  never reads or publishes a table between two phases. The apply runs under
   `context.WithoutCancel(req.Context())` bounded by `OPNSENSE_APPLY_TIMEOUT`,
   so a client disconnect cannot abort a batch half way. Across pods, the
   chart's `deploymentStrategy: Recreate` (its default, stated explicitly in the
