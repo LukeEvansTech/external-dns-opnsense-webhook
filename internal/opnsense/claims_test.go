@@ -340,6 +340,45 @@ func TestClaims_LaterDataIsNotClaimed(t *testing.T) {
 	}
 }
 
+// TestClaims_LaterAmbiguityKeepsTheRowHidden adds data by hand that makes it
+// unclear what a noted registry row covers. Reporting the row again would claim
+// the hand-made record at its data name.
+func TestClaims_LaterAmbiguityKeepsTheRowHidden(t *testing.T) {
+	const name = "k8s.main.a-app.nas.example.com"
+	f := fake.New(t)
+	row := func(host, rr, server, txt string) string {
+		return f.AddRow(fake.Row{Hostname: host, Domain: "nas.example.com", RR: rr, Server: server, TXTData: txt, Description: "external-dns"})
+	}
+	id := row("k8s.main.a-app", recordTypeTXT, "", stripTXTQuotes(label))
+	p := claimProvider(t, f, time.Hour)
+	if reads(t, p, name, recordTypeTXT) {
+		t.Fatal("registry row without data was reported")
+	}
+	data := row("app", recordTypeA, "192.0.2.1", "")
+	parent := seedRow(f, "nas", recordTypeA, "192.0.2.50")
+	for range 2 {
+		age(p, 2*time.Hour)
+		if reads(t, p, name, recordTypeTXT) {
+			t.Error("registry row was reported once its data became unclear")
+		}
+		if !hasRow(f, id) || p.claimCounts != (claimCounts{unmatched: 1}) {
+			t.Fatalf("rows=%d counts=%+v; want the row kept and unmatched", len(f.Rows()), p.claimCounts)
+		}
+	}
+	for _, gone := range []string{data, parent} {
+		if _, err := p.client.DelHostOverride(context.Background(), gone); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if reads(t, p, name, recordTypeTXT) || !hasRow(f, id) {
+		t.Fatal("the wait did not start again with the last unclear read")
+	}
+	age(p, 2*time.Hour)
+	if reads(t, p, name, recordTypeTXT) || hasRow(f, id) {
+		t.Error("registry row was not removed after a whole settled wait")
+	}
+}
+
 // TestClaims_PlannedDataKeepsTheRow creates data at the name of a registry row
 // that is due. The plan carries the registry row again, because the read left
 // it out, so the row is refreshed in place and covers the new data.

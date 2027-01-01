@@ -180,6 +180,12 @@ func (p *Provider) reviewClaims(ctx context.Context, snap *Snapshot) map[string]
 		if !ok || !single || !p.settled(t, name, data) {
 			slog.Debug("registry row does not settle which data it covers", "name", name, "uuid", row.UUID)
 			counts.unmatched++
+			if ok && known {
+				// Noted while it was settled: reporting it now would claim data
+				// that came later. Only the removal has to wait.
+				claim.since = now
+				hidden[name], noted[row.UUID] = true, claim
+			}
 			continue
 		}
 		if !known {

@@ -436,7 +436,8 @@ reviews the registry rows on every `Records()` call, once
   created or updated the record it covers. The uuid, name and value must be the
   ones first seen. The delete goes through phase 4, so it is verified and
   published like any other, at most 20 rows per read and within
-  `OPNSENSE_REQUEST_TIMEOUT`. A failure is logged, does not fail the read, and
+  `OPNSENSE_REQUEST_TIMEOUT`, plus one reconfigure. External-dns therefore
+  needs a read timeout of 90 s here, not the 30 s of section 4. A failure is logged, does not fail the read, and
   is tried again on the next.
 - **Why wait.** Between phases 1 and 2 a new name looks the same as a retained
   row. In this process the single-writer mutex covers that gap, because every
@@ -453,7 +454,9 @@ reviews the registry rows on every `Records()` call, once
   its own registry row where the configured prefix puts it; otherwise the row is
   left alone and still reported. The same holds for a wildcard row at the level
   of the data name, for two TXT rows at one name, and for a name the prefix does
-  not produce.
+  not produce. A row that was already left out before this became unclear stays
+  left out, because reporting it again would claim data that came later; it is
+  not removed, and its wait starts again.
 - **Reporting.** `externaldns_webhook_opnsense_retained_claims{state}` counts the
   rows of the last read that were not removed: `waiting`; `held`, because the
   name has data of another type, data this provider did not write, or the row

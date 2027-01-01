@@ -271,8 +271,10 @@ after a restart and when nothing else changes:
   Many `unmatched` rows mean that the prefix is not the one they were written
   with.
 
-A read that removes rows also reloads Unbound, so keep
-`--webhook-provider-read-timeout` at the 30 s shown above.
+A read that removes rows also reloads Unbound. On a slow firewall that adds up
+to `OPNSENSE_REQUEST_TIMEOUT` plus `OPNSENSE_RECONFIGURE_TIMEOUT` (65 s by
+default), so set `--webhook-provider-read-timeout` to 90 s. If a read still
+times out, the removal finishes and external-dns reads again on its next pass.
 
 Update both settings together with external-dns's own. Leave them unset with
 `txtSuffix` or encrypted registry values. While they are unset, and for `held`
