@@ -17,7 +17,7 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    uses: LukeEvansTech/shared-workflows/.github/workflows/security-scans.yml@b812bd14a00a8f2dba134dbadc398540eb52de71 # v1
+    uses: LukeEvansTech/shared-workflows/.github/workflows/security-scans.yml@a0348b5c21275fec27e6c57f4b898e44d4abacf7 # v1
     with:
       checkov-frameworks: github_actions,dockerfile
       trivy-scanners: vuln,secret,misconfig
