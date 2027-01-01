@@ -64,6 +64,14 @@ type Config struct {
 	MaxResourceEndpoints int  `env:"OPNSENSE_MAX_RESOURCE_ENDPOINTS" envDefault:"64"`
 	EnforceResourceLimit bool `env:"OPNSENSE_ENFORCE_RESOURCE_LIMIT" envDefault:"false"`
 
+	// TXTOwnerID and TXTPrefix repeat external-dns's --txt-owner-id and
+	// --txt-prefix. The provider needs both to tell which data a registry row
+	// covers, and so to remove a row whose data is gone. Without an owner it
+	// leaves such rows alone: it cannot learn either value from the protocol,
+	// and a guess could remove a row that is still in use.
+	TXTOwnerID string `env:"OPNSENSE_TXT_OWNER_ID" envDefault:""`
+	TXTPrefix  string `env:"OPNSENSE_TXT_PREFIX"   envDefault:""`
+
 	// ApplyTimeout bounds the converge phases only. The trailing reconfigure
 	// runs on its own detached context, because a reload that has already
 	// started must not be abandoned half-way, so the worst case for one
@@ -74,8 +82,9 @@ type Config struct {
 }
 
 // Validate checks the configuration and normalises Domains (lower-case, no
-// trailing dot) in place. It runs once at startup so a bad value fails the
-// process instead of a reconcile.
+// trailing dot) and TXTPrefix (lower-case, as external-dns reads it) in place.
+// It runs once at startup so a bad value fails the process instead of a
+// reconcile.
 func (c *Config) Validate() error {
 	u, err := url.Parse(c.Host)
 	if err != nil {
@@ -103,6 +112,10 @@ func (c *Config) Validate() error {
 		}
 		seen[d] = true
 		c.Domains[i] = d
+	}
+	c.TXTPrefix = strings.ToLower(c.TXTPrefix)
+	if c.TXTPrefix != "" && c.TXTOwnerID == "" {
+		return errors.New("OPNSENSE_TXT_PREFIX has no effect without OPNSENSE_TXT_OWNER_ID")
 	}
 	if c.OwnerMarker == "" {
 		return errors.New("OPNSENSE_OWNER_MARKER must not be empty")

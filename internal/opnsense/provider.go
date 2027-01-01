@@ -67,6 +67,15 @@ type Provider struct {
 	// a successful reconfigure, so a failed reload is repaired even when the
 	// next plan is empty.
 	pending atomic.Bool
+
+	// claims are the registry rows seen without their data, by uuid, and
+	// claimCounts the counts last reported for them (claims.go). applyMu
+	// guards both.
+	claims      map[string]retainedClaim
+	claimCounts claimCounts
+	// claimWait is how long a registry row has to be without data before it
+	// is removed.
+	claimWait time.Duration
 }
 
 // NewProvider validates cfg and builds the provider. It performs no I/O;
@@ -80,6 +89,7 @@ func NewProvider(cfg *Config) (*Provider, error) {
 		return nil, fmt.Errorf("creating opnsense client: %w", err)
 	}
 	p := &Provider{cfg: cfg, client: c, filter: endpoint.NewDomainFilter(cfg.Domains), applyMu: newTableLock()}
+	p.claimWait = p.ApplyBudget()
 	// Publish the gauge at zero so the series exists before the first apply:
 	// an alert on it must be able to tell "not pending" from "never reported".
 	p.setPending(false)
@@ -93,6 +103,9 @@ func (p *Provider) GetDomainFilter() endpoint.DomainFilterInterface { return p.f
 // Records returns the current host overrides as endpoints. A pending
 // reconfigure is applied first so the table returned is the table served. While
 // an apply runs the read waits, and fails if the apply outlasts the wait.
+//
+// With a registry owner configured, registry rows whose data is gone are left
+// out and in time removed (reviewClaims).
 func (p *Provider) Records(ctx context.Context) (eps []*endpoint.Endpoint, err error) {
 	defer func() { metrics.Get().RecordOperation(err) }()
 	if err := p.lockForRead(ctx); err != nil {
@@ -110,6 +123,12 @@ func (p *Provider) Records(ctx context.Context) (eps []*endpoint.Endpoint, err e
 	}
 	metrics.Get().RowsTotal.WithLabelValues(metrics.ProviderName).Set(float64(snap.Total))
 	eps = snap.Endpoints()
+	if p.cfg.TXTOwnerID != "" {
+		hidden := p.reviewClaims(ctx, snap)
+		eps = slices.DeleteFunc(eps, func(e *endpoint.Endpoint) bool {
+			return isTXT(e.RecordType) && hidden[e.DNSName]
+		})
+	}
 	byType := map[string]int{}
 	for _, e := range eps {
 		byType[e.RecordType]++
@@ -135,6 +154,7 @@ func (p *Provider) lockForRead(ctx context.Context) error {
 func (p *Provider) ApplyChanges(ctx context.Context, changes *plan.Changes) (err error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	p.forgetClaims(changes)
 
 	// Timed from here rather than from entry: waiting for the single-writer
 	// lock is queueing, not apply work, and folding it in would make the

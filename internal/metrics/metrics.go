@@ -31,6 +31,13 @@ const (
 	DropReasonTXT           = "txt"
 	DropReasonSize          = "size"
 
+	// States of a registry row without data that is not removed yet: its wait
+	// is running, something at the name keeps it, or its name does not settle
+	// which data it covers.
+	ClaimStateWaiting   = "waiting"
+	ClaimStateHeld      = "held"
+	ClaimStateUnmatched = "unmatched"
+
 	reconfigureOK    = "ok"
 	reconfigureError = "error"
 	labelEndpoint    = "endpoint"
@@ -79,6 +86,10 @@ type Metrics struct {
 	TXTInvalidTotal        *prometheus.CounterVec
 	LostWritesTotal        *prometheus.CounterVec
 	VerifyReadsFailedTotal *prometheus.CounterVec
+
+	// Registry rows without data
+	RetainedClaims             *prometheus.GaugeVec
+	RetainedClaimsRemovedTotal *prometheus.CounterVec
 
 	// Quality metrics
 	ConsecutiveErrors    *prometheus.GaugeVec
@@ -358,6 +369,22 @@ func build(f promauto.Factory, version string) *Metrics {
 			},
 			[]string{labelProvider},
 		),
+		RetainedClaims: f.NewGaugeVec(
+			prometheus.GaugeOpts{
+				Namespace: namespace,
+				Name:      "opnsense_retained_claims",
+				Help:      "Registry rows the last read did not remove although their data is gone or cannot be told, by state",
+			},
+			[]string{labelProvider, "state"},
+		),
+		RetainedClaimsRemovedTotal: f.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: namespace,
+				Name:      "opnsense_retained_claims_removed_total",
+				Help:      "Registry rows without data that a read removed",
+			},
+			[]string{labelProvider},
+		),
 
 		ConsecutiveErrors: f.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -405,7 +432,7 @@ var DropReasons = []string{
 	DropReasonSize,
 }
 
-// preCreateChildren creates the counter children whose label sets are closed,
+// preCreateChildren creates the children whose label sets are closed,
 // so each series exists at zero from startup. A counter that first appears
 // mid-window with a non-zero value has no earlier sample for increase() or
 // rate() to diff against, and its first increment is invisible to an alert;
@@ -416,6 +443,10 @@ func (m *Metrics) preCreateChildren() {
 	m.VerifyReadsFailedTotal.WithLabelValues(ProviderName)
 	m.PagesFetchedTotal.WithLabelValues(ProviderName)
 	m.ReadRestartsTotal.WithLabelValues(ProviderName)
+	m.RetainedClaimsRemovedTotal.WithLabelValues(ProviderName)
+	for _, state := range []string{ClaimStateWaiting, ClaimStateHeld, ClaimStateUnmatched} {
+		m.RetainedClaims.WithLabelValues(ProviderName, state)
+	}
 	for _, result := range []string{reconfigureOK, reconfigureError} {
 		m.ReconfigureTotal.WithLabelValues(ProviderName, result)
 	}

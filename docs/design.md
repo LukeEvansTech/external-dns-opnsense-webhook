@@ -26,7 +26,7 @@ Success looks like:
 - `GET /records` answers external-dns inside its 5 s default read timeout at
   the current table size, and the deployment raises that timeout anyway.
 - Replanned writes and pending reconfigures converge on a later reconcile
-  without touching unrelated rows (section 6.2). Section 12 covers retained
+  without touching unrelated rows (section 6.2). Section 6.5 covers retained
   registry rows that the planner no longer sees.
 - Zero fatal log lines from external-dns over a week that are attributable to
   the sidecar.
@@ -73,7 +73,7 @@ Layout (copied from the UniFi repository, provider package replaced):
 cmd/external-dns-opnsense-webhook/main.go   logger, metrics, config, provider, signal ctx, server
 internal/config/        SERVER_*, HEALTH_SERVER_ADDR, READINESS_CACHE_TTL, LOG_*, PPROF_ENABLED
 internal/dnsprovider/   Init(): env.Parse(opnsense.Config) -> opnsense.NewProvider
-internal/opnsense/      types.go, client.go, transport.go, dto.go, snapshot.go, provider.go, apply.go, names.go, errors.go
+internal/opnsense/      types.go, client.go, transport.go, dto.go, snapshot.go, provider.go, apply.go, rounds.go, claims.go, names.go, errors.go
 internal/webhook/       protocol adapter over provider.Provider (unchanged from UniFi)
 internal/server/        two http.Servers, middleware, cached readiness (unchanged)
 internal/metrics/       registry, provider label "opnsense"
@@ -100,6 +100,8 @@ non-zero before the server starts.
 | `OPNSENSE_CA_CERT`                                                                                    | empty                          | PEM bundle path; wins over skip-verify. TLS 1.2 minimum.                                                                                                                                                                   |
 | `OPNSENSE_ADD_PTR`                                                                                    | `false`                        | Value of `addptr` on every managed A/AAAA row.                                                                                                                                                                             |
 | `OPNSENSE_OWNER_MARKER`                                                                               | `external-dns`                 | Written into `description` on every managed row (for operators filtering the grid, and for the startup served-state check in section 8). Never used for ownership decisions.                                               |
+| `OPNSENSE_TXT_OWNER_ID`                                                                               | empty                          | external-dns's `--txt-owner-id`. Set it to remove registry rows whose data is gone (section 6.5). Empty: such rows are left alone.                                                                                         |
+| `OPNSENSE_TXT_PREFIX`                                                                                 | empty                          | external-dns's `--txt-prefix`, written the same way, `%{record_type}` included. Rejected without `OPNSENSE_TXT_OWNER_ID`.                                                                                                  |
 | `OPNSENSE_PAGE_SIZE`                                                                                  | `150`                          | `rowCount` per `searchHostOverride` page. 1..500.                                                                                                                                                                          |
 | `OPNSENSE_READ_ATTEMPTS`                                                                              | `3`                            | Full re-reads allowed when a paginated read is inconsistent (section 6.1).                                                                                                                                                 |
 | `OPNSENSE_APPLY_WORKERS`                                                                              | `1`                            | Goroutines converging names inside one apply phase. 1..32. Orchestration only: every write to the firewall is serialised behind one mutex whatever this is set to (section 6.2, step 4).                                   |
@@ -203,6 +205,8 @@ endpoints. Resource limits do not change the incoming body limit.
   desired endpoint colliding with one is skipped by external-dns with its
   owner-mismatch log, the same as any hand-made row.
 - **5.** `ttl` of `""` or `"0"` means unset (`RecordTTL(0)`).
+- **6.** With `OPNSENSE_TXT_OWNER_ID` set, registry rows without data are left
+  out of the result and in time removed (section 6.5).
 
 ### 6.2 ApplyChanges()
 
@@ -338,7 +342,7 @@ Algorithm:
 - **9. Return.** Any error becomes a 500 whose body is the joined message (the
   webhook adapter writes it, so it reaches external-dns's log); external-dns
   re-plans on its next cycle. I3 covers writes in the new plan. See section
-  12 for registry rows omitted from later plans. A repair reconfigure from
+  6.5 for registry rows omitted from later plans. A repair reconfigure from
   `Records()` and the trailing reconfigure of an apply share one mutex, so at
   most one reconfigure is in flight.
 
@@ -400,6 +404,65 @@ Algorithm:
   phase gate handles it and the removal phase retains the key's rows.
   An explicit update or a registry refresh can still reuse the old row.
 
+### 6.5 Retained registry rows
+
+A registry row can outlive its data: the data delete of phase 3 succeeds and the
+TXT delete of phase 4 fails, is held back or is cut short, or the data row is
+removed by hand. external-dns folds registry rows into ownership labels and
+never returns them as endpoints, so no later plan deletes such a row. In v0.24.0
+an empty plan does not reach `ApplyChanges` at all. The provider therefore
+reviews the registry rows on every `Records()` call, once
+`OPNSENSE_TXT_OWNER_ID` is set. Without it nothing in this section happens.
+
+- **Settings.** `OPNSENSE_TXT_OWNER_ID` and `OPNSENSE_TXT_PREFIX` repeat
+  external-dns's `--txt-owner-id` and `--txt-prefix`. The row's value names its
+  owner but not its data, and its name gives the data away only to a reader who
+  knows the prefix. Neither value is part of the webhook protocol outside a
+  plan. A registry with `--txt-suffix` or encrypted values is not supported:
+  leave the owner unset.
+- **Which rows.** An enabled TXT row whose value names the configured owner, and
+  whose name is the prefix, for A, AAAA or TXT, in front of a name that 6.3 can
+  split. It is without data when the snapshot has no row of that type at the
+  data name. Disabled rows and aliases count as data.
+- **Left out of the read.** A row without data is not returned to external-dns.
+  A plan that creates data at the name then carries the registry row again, and
+  phase 1 refreshes the row in place before phase 2 writes the data. Data that
+  appears at the name by other means stays unowned: the provider remembers the
+  row, by uuid, name and value, for as long as the process runs and no plan
+  creates that data.
+- **Removal.** A read removes the row when every read since the first one,
+  for at least `OPNSENSE_APPLY_TIMEOUT` plus `OPNSENSE_RECONFIGURE_TIMEOUT`
+  (165 s by default), showed no data of any type at the name and no plan
+  created or updated the record it covers. The uuid, name and value must be the
+  ones first seen. The delete goes through phase 4, so it is verified and
+  published like any other, at most 20 rows per read and within
+  `OPNSENSE_REQUEST_TIMEOUT`, plus one reconfigure. External-dns therefore
+  needs a read timeout of 90 s here, not the 30 s of section 4. A failure is logged, does not fail the read, and
+  is tried again on the next.
+- **Why wait.** Between phases 1 and 2 a new name looks the same as a retained
+  row. In this process the single-writer mutex covers that gap, because every
+  read takes it. A second writer is not expected (6.2 step 1), but its
+  apply ends within the same budget, so the wait covers it as well. The wait is
+  in memory: a restart starts it again and needs no stored state.
+- **Why only on a read.** external-dns omits a registry row from a plan when its
+  last read showed the row. Removing rows during an apply or at startup could
+  fall between that read and that plan. A row that is removed on a read was
+  already left out of the earlier ones.
+- **Rows it does not judge.** The configured prefix may differ from the one the
+  rows were written with, which would make live rows look as if their data were
+  gone. If the row's name also ends in another data name, that name must have
+  its own registry row where the configured prefix puts it; otherwise the row is
+  left alone and still reported. The same holds for a wildcard row at the level
+  of the data name, for two TXT rows at one name, and for a name the prefix does
+  not produce. A row that was already left out before this became unclear stays
+  left out, because reporting it again would claim data that came later; it is
+  not removed, and its wait starts again.
+- **Reporting.** `externaldns_webhook_opnsense_retained_claims{state}` counts the
+  rows of the last read that were not removed: `waiting`; `held`, because the
+  name has data of another type, data this provider did not write, or the row
+  has aliases; `unmatched`, not judged as above. Changed counts are logged once.
+  `externaldns_webhook_opnsense_retained_claims_removed_total` counts removals.
+
 ## 7. Client and transport
 
 - `http.Client` with a custom `http.Transport`: `ForceAttemptHTTP2: true`,
@@ -447,8 +510,10 @@ Algorithm:
   `externaldns_webhook_opnsense_lost_writes_total{operation}` (writes the
   firewall acknowledged that the re-read after the phase showed were not
   saved), `externaldns_webhook_opnsense_verify_reads_failed_total` (verification
-  reads that failed, so that apply's writes went unverified). `README.md` lists
-  the whole set with its labels.
+  reads that failed, so that apply's writes went unverified),
+  `externaldns_webhook_opnsense_retained_claims{state}` (gauge) and
+  `externaldns_webhook_opnsense_retained_claims_removed_total` (section 6.5).
+  `README.md` lists the whole set with its labels.
 - Logs: `log/slog` JSON; every write logs name, type, target, uuid and outcome
   at info; the raw table is never logged, even at debug.
 - Alerts for the consuming cluster to define: `ExternalDNSStale` (no successful
@@ -500,7 +565,10 @@ credentials.
   TXT create, A create, update and A delete each acknowledged by the firewall
   but not saved; process restart with a pending reconfigure). Each scenario
   checks the config and served tables within three reconciles. The failed
-  TXT delete case expects the retained claim described in section 12.
+  TXT delete case runs with the default settings and expects the retained claim
+  described in section 12. Separate scenarios set the registry owner and expect
+  the claim to be removed after a restart and empty plans, refreshed when
+  external-dns uses the name again, and not applied to a hand-made row (6.5).
   In a separate scenario, a name whose registry value is over 255
   bytes stays unwritten while another name is created, updated and deleted.
 - End-to-end (`-tags e2e`, CI on PRs): protocol level against the fake:
@@ -563,16 +631,24 @@ credentials.
   first reconcile; it needs no provider feature, only a script, but it
   duplicates the registry's serialisation and was not chosen. Available if the
   measured window turns out unacceptable.
-- **Orphan registry TXT rows are permanent until swept.** If the data row's
-  delete succeeds and the TXT delete then fails (phase 3 succeeds, phase 4
-  fails), the TXT row stays: external-dns's TXT registry folds registry rows
-  into ownership labels and never returns them as endpoints, so no later plan
-  deletes them. The reconcile suite pins this behaviour. A TXT row held back
-  from phase 4 although its own data row went (the name's other record type
-  failed, or the endpoint had no label) stays the same way. Before reusing a
-  name, check its registry rows with the operator's migration tooling. Verify
-  the original claim is unchanged and all data it covers is absent before
-  removing it. The provider keeps no persistent history of delete requests.
+- **Orphan registry TXT rows** stay when the data row's delete succeeds and the
+  TXT delete then fails (phase 3 succeeds, phase 4 fails), or when the TXT row is
+  held back from phase 4 although its own data row went (the name's other record
+  type failed, or the endpoint had no label). No later plan deletes them. With
+  `OPNSENSE_TXT_OWNER_ID` set the provider removes them on a later read
+  (section 6.5), also after a restart and when every later plan is empty.
+  Without it they are permanent until swept, and the reconcile suite pins that.
+  A check by hand is needed before reusing a name when the setting is absent,
+  and for a row counted as `held` or `unmatched`: verify the original claim is
+  unchanged (uuid, name and exact value) and all data it covers is absent, in
+  both address families and with no aliases, before removing it. The provider
+  keeps no persistent history of delete requests. Data created by hand at the
+  name is therefore taken for the registry's own if it is there before the first
+  read that would have shown the row without data, or if the process restarts
+  while both are there. Before reusing a name by hand, wait for a read after the
+  delete and for `externaldns_webhook_opnsense_retained_claims` to be 0 in every
+  state, or check that no counted row is for that name: `waiting` and `held`
+  rows are logged when first seen, `unmatched` rows at debug level.
 - **Unbound restart per apply**: each apply with changes stops and starts
   Unbound (cache preserved unless `cacheflush` is set).
   `--min-event-sync-interval` on the controller bounds the rate if HTTPRoute

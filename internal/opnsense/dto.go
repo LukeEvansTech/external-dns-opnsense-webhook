@@ -1,6 +1,7 @@
 package opnsense
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -141,6 +142,12 @@ func (r *hostRow) UnmarshalJSON(data []byte) error {
 }
 
 func (r hostRow) enabled() bool { return r.Enabled != "0" && r.Enabled != "" }
+
+// childName is the name one of the row's aliases is served at. An alias
+// without a hostname or domain inherits the row's.
+func (r hostRow) childName(child hostRow) string {
+	return joinName(cmp.Or(child.Hostname, r.Hostname), cmp.Or(child.Domain, r.Domain))
+}
 
 // ttlValue returns the row's TTL or 0 when unset.
 func (r hostRow) ttlValue() int64 { return parseTTL(r.TTL) }

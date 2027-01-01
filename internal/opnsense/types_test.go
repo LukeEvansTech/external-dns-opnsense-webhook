@@ -31,6 +31,17 @@ func TestConfig_ValidateNormalisesDomains(t *testing.T) {
 	}
 }
 
+func TestConfig_RegistrySettings(t *testing.T) {
+	c := validConfig()
+	c.TXTOwnerID, c.TXTPrefix = "Main", "K8s.%{record_type}-"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if c.TXTOwnerID != "Main" || c.TXTPrefix != "k8s.%{record_type}-" {
+		t.Errorf("owner = %q, prefix = %q; want the owner as given and the prefix lower-cased", c.TXTOwnerID, c.TXTPrefix)
+	}
+}
+
 func TestConfig_ValidateRejects(t *testing.T) {
 	cases := []struct {
 		name string
@@ -50,6 +61,7 @@ func TestConfig_ValidateRejects(t *testing.T) {
 		{"no domains", func(c *Config) { c.Domains = nil }},
 		{"apply timeout below reconfigure", func(c *Config) { c.ApplyTimeout = 10 * time.Second }},
 		{"empty marker", func(c *Config) { c.OwnerMarker = "" }},
+		{"registry prefix without owner", func(c *Config) { c.TXTPrefix = "k8s." }},
 		{"request timeout non-positive", func(c *Config) { c.RequestTimeout = 0 }},
 		{"reconfigure timeout non-positive", func(c *Config) { c.ReconfigureTimeout = 0 }},
 		{"retry attempts too large", func(c *Config) { c.RetryAttempts = 11 }},
@@ -83,6 +95,9 @@ func TestConfig_DefaultsFromEnv(t *testing.T) {
 	}
 	if c.PageSize != 150 || c.ApplyWorkers != 1 || c.ReadAttempts != 3 || c.AddPTR || c.SkipTLSVerify {
 		t.Errorf("defaults wrong: %+v", c)
+	}
+	if c.TXTOwnerID != "" || c.TXTPrefix != "" {
+		t.Error("expected no registry owner or prefix")
 	}
 	if c.MaxResourceEndpoints != 64 || c.EnforceResourceLimit {
 		t.Error("expected a report-only resource limit of 64")
