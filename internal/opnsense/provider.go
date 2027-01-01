@@ -23,6 +23,29 @@ import (
 // each of its own rows.
 const registryMarker = "heritage=external-dns"
 
+// readLockWait bounds how long Records waits for a running apply. external-dns
+// retries a failed read on its next pass but exits when its own client times
+// out, so the wait has to end first: that timeout is 15 s with its defaults.
+const readLockWait = 10 * time.Second
+
+// tableLock is a mutex that a waiter can give up on.
+type tableLock chan struct{}
+
+func newTableLock() tableLock { return make(tableLock, 1) }
+
+func (l tableLock) Lock()   { l <- struct{}{} }
+func (l tableLock) Unlock() { <-l }
+
+// LockContext takes the lock, or returns the context's error if that ends first.
+func (l tableLock) LockContext(ctx context.Context) error {
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Provider is the external-dns provider over OPNsense Unbound host overrides.
 type Provider struct {
 	provider.BaseProvider
@@ -31,12 +54,13 @@ type Provider struct {
 	client *Client
 	filter *endpoint.DomainFilter
 
-	// applyMu serialises ApplyChanges, and Records while it reviews registry
-	// rows. external-dns is sequential, so contention only follows a client
-	// timeout; the late request waits.
-	applyMu sync.Mutex
-	// reconfigureMu serialises the reload itself, which applies and reads can
-	// both reach. Two concurrent reloads of the same saved table are wasted
+	// applyMu is held for a whole ApplyChanges and a whole Records, so a read
+	// neither sees nor publishes a half-written change set. external-dns is
+	// sequential, so contention only follows a client timeout or restart; a
+	// late apply waits, a late read waits for readLockWait.
+	applyMu tableLock
+	// reconfigureMu serialises the reload itself, which applies, reads and the
+	// startup check can all reach. Two concurrent reloads of the same saved table are wasted
 	// work on a firewall that restarts Unbound to honour them.
 	reconfigureMu sync.Mutex
 	// pending is set before the first write of an apply and cleared only by
@@ -64,7 +88,7 @@ func NewProvider(cfg *Config) (*Provider, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating opnsense client: %w", err)
 	}
-	p := &Provider{cfg: cfg, client: c, filter: endpoint.NewDomainFilter(cfg.Domains)}
+	p := &Provider{cfg: cfg, client: c, filter: endpoint.NewDomainFilter(cfg.Domains), applyMu: newTableLock()}
 	p.claimWait = p.ApplyBudget()
 	// Publish the gauge at zero so the series exists before the first apply:
 	// an alert on it must be able to tell "not pending" from "never reported".
@@ -77,18 +101,17 @@ func NewProvider(cfg *Config) (*Provider, error) {
 func (p *Provider) GetDomainFilter() endpoint.DomainFilterInterface { return p.filter }
 
 // Records returns the current host overrides as endpoints. A pending
-// reconfigure is applied first so the table returned is the table served.
+// reconfigure is applied first so the table returned is the table served. While
+// an apply runs the read waits, and fails if the apply outlasts the wait.
 //
 // With a registry owner configured, registry rows whose data is gone are left
-// out and in time removed (reviewClaims). Such a read takes the single-writer
-// lock, so it never sees an apply between a registry row and its data.
+// out and in time removed (reviewClaims).
 func (p *Provider) Records(ctx context.Context) (eps []*endpoint.Endpoint, err error) {
 	defer func() { metrics.Get().RecordOperation(err) }()
-	review := p.cfg.TXTOwnerID != ""
-	if review {
-		p.applyMu.Lock()
-		defer p.applyMu.Unlock()
+	if err := p.lockForRead(ctx); err != nil {
+		return nil, err
 	}
+	defer p.applyMu.Unlock()
 	if p.pending.Load() {
 		if rerr := p.reconfigure(true); rerr != nil {
 			return nil, fmt.Errorf("applying pending reconfigure before read: %w", rerr)
@@ -100,7 +123,7 @@ func (p *Provider) Records(ctx context.Context) (eps []*endpoint.Endpoint, err e
 	}
 	metrics.Get().RowsTotal.WithLabelValues(metrics.ProviderName).Set(float64(snap.Total))
 	eps = snap.Endpoints()
-	if review {
+	if p.cfg.TXTOwnerID != "" {
 		hidden := p.reviewClaims(ctx, snap)
 		eps = slices.DeleteFunc(eps, func(e *endpoint.Endpoint) bool {
 			return isTXT(e.RecordType) && hidden[e.DNSName]
@@ -114,6 +137,16 @@ func (p *Provider) Records(ctx context.Context) (eps []*endpoint.Endpoint, err e
 		metrics.Get().UpdateRecordsByType(rr, byType[rr])
 	}
 	return eps, nil
+}
+
+// lockForRead takes applyMu for a read, waiting at most readLockWait.
+func (p *Provider) lockForRead(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, readLockWait)
+	defer cancel()
+	if err := p.applyMu.LockContext(ctx); err != nil {
+		return fmt.Errorf("waiting for a running apply before read: %w", err)
+	}
+	return nil
 }
 
 // ApplyChanges converges the table towards the plan (apply.go) under a

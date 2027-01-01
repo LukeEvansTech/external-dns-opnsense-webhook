@@ -177,8 +177,8 @@ endpoints. Resource limits do not change the incoming body limit.
   OPNsense appends each row's uuid to its sort key (`ArrayField::sortedBy`), so
   the order is total and deterministic for an unchanged table. Offset
   pagination gives no snapshot guarantee, so a read is accepted only if all of
-  these hold: `total` is identical on every page; no page before the last is
-  empty; the page count does not exceed `ceil(total / PAGE_SIZE) + 1`; and the
+  these hold: `total` is present and identical on every page; a page with a
+  `total` of 0 carries no rows; no page before the last is empty; the page count does not exceed `ceil(total / PAGE_SIZE) + 1`; and the
   number of unique uuids collected, counted before any filtering, equals
   `total`. Otherwise the whole read restarts, up to `OPNSENSE_READ_ATTEMPTS`,
   then `Records()` returns an error. A partial table is never returned and
@@ -228,10 +228,11 @@ provider keeps four invariants:
 
 Algorithm:
 
-- **1. Single writer.** One `sync.Mutex` serialises `ApplyChanges`, and
-  `Records()` when it reviews registry rows (section 6.5);
+- **1. Single writer.** One lock serialises `ApplyChanges` and `Records()`;
   external-dns is sequential, so a second request only ever arrives after a
-  client timeout, and it waits. The apply runs under
+  client timeout or restart. A second apply waits. A read waits up to 10 s and
+  then returns an error, which external-dns retries on its next pass, so it
+  never reads or publishes a table between two phases. The apply runs under
   `context.WithoutCancel(req.Context())` bounded by `OPNSENSE_APPLY_TIMEOUT`,
   so a client disconnect cannot abort a batch half way. Across pods, the
   chart's `deploymentStrategy: Recreate` (its default, stated explicitly in the
@@ -438,8 +439,8 @@ reviews the registry rows on every `Records()` call, once
   `OPNSENSE_REQUEST_TIMEOUT`. A failure is logged, does not fail the read, and
   is tried again on the next.
 - **Why wait.** Between phases 1 and 2 a new name looks the same as a retained
-  row. In this process the single-writer mutex covers that gap, because a
-  reviewing read takes it. A second writer is not expected (6.2 step 1), but its
+  row. In this process the single-writer mutex covers that gap, because every
+  read takes it. A second writer is not expected (6.2 step 1), but its
   apply ends within the same budget, so the wait covers it as well. The wait is
   in memory: a restart starts it again and needs no stored state.
 - **Why only on a read.** external-dns omits a registry row from a plan when its

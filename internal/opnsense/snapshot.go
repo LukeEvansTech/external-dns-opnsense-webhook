@@ -28,8 +28,9 @@ type Snapshot struct {
 }
 
 // Snapshot pages through searchHostOverride under the consistency rules:
-// total constant across pages, no empty page before the end, page count
-// bounded, unique uuid count equal to total. Otherwise the read restarts, up
+// total present and constant across pages, no rows under a total of 0, no
+// empty page before the end, page count bounded, unique uuid count equal to
+// total. Otherwise the read restarts, up
 // to ReadAttempts, then fails. A partial table is never returned.
 func (c *Client) Snapshot(ctx context.Context) (*Snapshot, error) {
 	var lastErr error
@@ -71,12 +72,17 @@ func (c *Client) readAll(ctx context.Context) ([]hostRow, int, error) {
 			return nil, 0, err
 		}
 		switch {
+		case page.Total < 0:
+			return nil, 0, &inconsistentError{fmt.Sprintf("no usable total on page %d", current)}
 		case total < 0:
 			total = page.Total
 		case page.Total != total:
 			return nil, 0, &inconsistentError{fmt.Sprintf("total changed from %d to %d on page %d", total, page.Total, current)}
 		}
 		if total == 0 {
+			if len(page.Rows) > 0 {
+				return nil, 0, &inconsistentError{fmt.Sprintf("%d rows on page %d for total 0", len(page.Rows), current)}
+			}
 			return nil, 0, nil
 		}
 		maxPages := (total+pageSize-1)/pageSize + 1
